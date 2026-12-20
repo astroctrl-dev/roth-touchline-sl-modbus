@@ -1,0 +1,5 @@
+# Load roth-floor-overview.js as a Lovelace module resource.
+# Replace the placeholder with a measured Roth floor sensor from your entity registry.
+type: custom:roth-floor-overview
+entities:
+  - sensor.replace_with_roth_floor_sensor

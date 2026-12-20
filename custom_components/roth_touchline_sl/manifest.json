@@ -1,0 +1,1 @@
+{"domain":"roth_touchline_sl","name":"Roth Touchline SL","version":"0.2.2","documentation":"https://roth-uk.com/fileadmin/user_upload/Roth_North_Europe/Images_for_Roth_North_Europe/UK/Pdf_files/Support/Firmware/Modbus_RTU_integration_UK_20240715.pdf","requirements":[],"codeowners":[],"config_flow":true,"iot_class":"local_polling"}

@@ -1,0 +1,14 @@
+{
+  "title": "Roth Touchline SL",
+  "config": {
+    "step": {"user": {"title": "Roth Touchline SL hinzufügen", "description": "Beenden Sie vor dem Speichern andere aktive Clients des Gateways. Trennen Sie Zonen und Bereiche durch Kommas. Zugeordnete Bodensensoren werden nach dem Anlegen des Raumsensors automatisch erkannt.", "data": {"host": "IP-Adresse oder Hostname des Gateways", "port": "TCP-Port", "unit": "RTU-Geräteadresse", "zones": "Thermostatzonen und Zonenbereiche", "room_zone_range": "Zusätzliche Zonen und Bereiche für Raumtemperaturen (ohne Sollwerte)", "name_language": "Anzeigesprache"}},
+      "reconfigure": {"title": "Verbindung zum Roth-Gateway ändern", "description": "Home Assistant prüft die neue Verbindung mit einem Lesezugriff. Dadurch wird kein Schreibzugriff gewährt.", "data": {"host": "IP-Adresse oder Hostname des Gateways", "port": "TCP-Port", "unit": "RTU-Geräteadresse"}}},
+    "abort": {"already_configured": "Dieses Gateway ist bereits eingerichtet."},
+    "error": {"invalid_host": "Geben Sie eine gültige IP-Adresse oder einen Hostnamen ein.", "invalid_port": "Geben Sie einen TCP-Port von 1 bis 65535 ein.", "invalid_unit": "Geben Sie eine RTU-Geräteadresse von 1 bis 247 ein.", "cannot_connect": "Keine gültige Antwort vom Gateway mit dieser Adresse, diesem Port und dieser RTU-Geräteadresse.", "invalid_zones": "Geben Sie mindestens eine Zone oder einen Bereich ein.", "invalid_room_zone_range": "Trennen Sie Zonen und aufsteigende Bereiche innerhalb S01–S48 durch Kommas, z. B. S05, S09–S14."}
+  },
+  "options": {
+    "step": {"init": {"title": "Roth Touchline SL – Optionen", "description": "Trennen Sie Zonen und Bereiche durch Kommas. Zugeordnete Bodensensoren werden nach dem Anlegen des Raumsensors automatisch erkannt.", "data_description": {"allow_floor_changes": "Aktiviert keine Schreibzugriffe ohne geprüfte Gerätezuordnung."}, "data": {"allow_floor_changes": "Bodeneinstellungen ändern erlauben", "zones": "Thermostatzonen und Zonenbereiche", "room_zone_range": "Zusätzliche Zonen und Bereiche für Raumtemperaturen (ohne Sollwerte)", "name_language": "Anzeigesprache"}}},
+    "error": {"invalid_zones": "Geben Sie mindestens eine Zone oder einen Bereich ein.", "invalid_room_zone_range": "Trennen Sie Zonen und aufsteigende Bereiche innerhalb S01–S48 durch Kommas, z. B. S05, S09–S14."}
+  },
+  "selector": {"name_language": {"options": {"default": "Standard (Home-Assistant-Sprache)", "nb": "Norwegisches Bokmål", "nn": "Norwegisches Nynorsk", "en-GB": "Britisches Englisch", "de": "Deutsch"}}}
+}

@@ -1,0 +1,14 @@
+{
+  "title": "Roth Touchline SL",
+  "config": {
+    "step": {"user": {"title": "Legg til Roth Touchline SL", "description": "Stopp andre aktive klienter på gatewayen før du lagrer. Oppgi soner og intervaller adskilt med komma. Kartlagte gulvsensorer oppdages automatisk etter at romsensoren er opprettet.", "data": {"host": "Gatewayens IP-adresse eller vertsnavn", "port": "TCP-port", "unit": "RTU-enhet", "zones": "Termostatsoner og soneintervaller", "room_zone_range": "Ekstra soner og intervaller for romtemperatur (uten settpunkter)", "name_language": "Språk for visningsnavn"}},
+      "reconfigure": {"title": "Endre tilkoblingen til Roth-gatewayen", "description": "Home Assistant sjekker den nye tilkoblingen med én lesing. Dette gir ikke skrivetilgang.", "data": {"host": "Gatewayens IP-adresse eller vertsnavn", "port": "TCP-port", "unit": "RTU-enhet"}}},
+    "abort": {"already_configured": "Gatewayen er allerede konfigurert."},
+    "error": {"invalid_host": "Oppgi en gyldig IP-adresse eller et vertsnavn.", "invalid_port": "Oppgi en TCP-port fra 1 til 65535.", "invalid_unit": "Oppgi en RTU-enhet fra 1 til 247.", "cannot_connect": "Ingen gyldig respons fra gatewayen på denne adressen, porten og RTU-enheten.", "invalid_zones": "Oppgi minst én sone eller ett intervall.", "invalid_room_zone_range": "Bruk komma mellom soner og stigende intervaller innenfor S01–S48, for eksempel S05, S09–S14."}
+  },
+  "options": {
+    "step": {"init": {"title": "Innstillinger for Roth Touchline SL", "description": "Oppgi soner og intervaller adskilt med komma. Kartlagte gulvsensorer oppdages automatisk etter at romsensoren er opprettet.", "data_description": {"allow_floor_changes": "Aktiverer ikke skriving uten en verifisert enhetskobling."}, "data": {"allow_floor_changes": "Tillat endring av gulvinnstillinger", "zones": "Termostatsoner og soneintervaller", "room_zone_range": "Ekstra soner og intervaller for romtemperatur (uten settpunkter)", "name_language": "Språk for visningsnavn"}}},
+    "error": {"invalid_zones": "Oppgi minst én sone eller ett intervall.", "invalid_room_zone_range": "Bruk komma mellom soner og stigende intervaller innenfor S01–S48, for eksempel S05, S09–S14."}
+  },
+  "selector": {"name_language": {"options": {"default": "Standard (Home Assistant-språk)", "nb": "Norsk bokmål", "nn": "Norsk nynorsk", "en-GB": "Britisk engelsk", "de": "Tysk"}}}
+}

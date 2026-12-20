@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="340" viewBox="0 0 1120 340" role="img" aria-labelledby="title desc">
+  <title id="title">Roth Touchline SL connection overview</title>
+  <desc id="desc">Home Assistant sends Modbus RTU transparently over a TCP/IP network to an RS485 to TCP/IP gateway, which connects over RS485 A/B to the Roth Touchline SL Master BMS/Modbus port. A dashed optional signal GND path is conditional: connect it only if both device manuals support it. No terminal polarity or device-specific GND terminal is claimed.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#263746"/></marker>
+    <style>.box{fill:#f4f7f9;stroke:#263746;stroke-width:2;rx:10}.label{font:600 20px sans-serif;fill:#16232d;text-anchor:middle}.small{font:16px sans-serif;fill:#263746;text-anchor:middle}.link{stroke:#263746;stroke-width:3;fill:none;marker-end:url(#arrow)}.optional{stroke:#263746;stroke-width:2;stroke-dasharray:8 6;fill:none}</style>
+  </defs>
+  <rect class="box" x="25" y="80" width="220" height="115"/><text class="label" x="135" y="128">Home Assistant</text><text class="small" x="135" y="158">Modbus RTU</text>
+  <path class="link" d="M245 137 H430"/><text class="label" x="337" y="97">TCP/IP network</text><text class="small" x="337" y="177">Modbus RTU over TCP</text>
+  <rect class="box" x="430" y="60" width="270" height="155"/><text class="label" x="565" y="108">RS485 to TCP/IP</text><text class="label" x="565" y="137">gateway</text><text class="small" x="565" y="176">TCP ↔ RS485 bridge</text>
+  <path class="link" d="M700 137 H875"/><text class="label" x="787" y="97">RS485 A/B</text><text class="small" x="787" y="177">pair (overview only)</text>
+  <rect class="box" x="875" y="60" width="220" height="155"/><text class="label" x="985" y="108">Roth Touchline SL</text><text class="label" x="985" y="137">Master</text><text class="small" x="985" y="176">BMS/Modbus port</text>
+  <path class="optional" d="M565 215 V260 H985 V215"/><text class="small" x="775" y="285">Optional signal GND — only if BOTH manuals support it</text>
+  <text class="small" x="560" y="324">Overview only; follow both manuals for terminal labels and polarity.</text>
+</svg>
