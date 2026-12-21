@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+from .const import CONF_ROOM_ZONE_SELECTION, CONF_ZONES
+
 # Slot syntax is not an allowlist of wire offsets.
 _ROOM_TERM = re.compile(r"\s*S([0-9]{1,2})(?:\s*[-–]\s*S([0-9]{1,2}))?\s*", re.IGNORECASE)
 
@@ -13,6 +15,21 @@ class RoomSelection:
     text: str
     zones: tuple[str, ...]
     singles: tuple[str, ...]
+
+def saved_primary_selection(data, options) -> str:
+    """Read saved selections in place, including lists from older options."""
+    for values in (options, data):
+        if (text := values.get(CONF_ROOM_ZONE_SELECTION)) is not None:
+            if not isinstance(text, str):
+                raise ValueError("invalid_room_zone_range")
+            return text
+        if CONF_ZONES in values:
+            legacy = values[CONF_ZONES]
+            if not isinstance(legacy, (list, tuple)) or any(not isinstance(zone, str) for zone in legacy):
+                raise ValueError("invalid_room_zone_range")
+            return ", ".join(legacy)
+    return ""
+
 
 def parse_room_selection(value: str) -> RoomSelection:
     """Reject any malformed term; retain valid but unmapped choices as diagnostics."""

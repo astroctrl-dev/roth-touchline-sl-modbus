@@ -10,11 +10,12 @@ from types import MappingProxyType
 
 from .const import MeasurementKind, Quality
 from .floor_change import LimitRule, floor_changes_allowed
-from .master_status import MasterWord
+from .master_status import MasterWord, valid_configured_mode
 from .model import Reading
 from .network_settings import ReadConnection
 from .physical_rtu import modbus_crc16, StreamConnect, UNIT_ID, FUNCTION_READ_HOLDING_REGISTERS
 from .read_plan import ReadKey, ReadPlan
+from .room_profile import room_profile_offset
 
 _TARGET = MeasurementKind.ROOM_TARGET
 MASTER_CONFIGURED_KEY: ReadKey = ('master', MasterWord.CONFIGURED_MODE)
@@ -44,11 +45,18 @@ class RoomTargetBinding:
     limits: LimitRule
     connect: StreamConnect
     read_plan: ReadPlan
+    automatic_profile: bool = False
 
     def matches(self, entry_id: str, zone: str) -> bool:
-        return (self.entry_id == entry_id == self.read_plan.entry_id and self.zone == zone
-                and self.read_plan.connection.unit == UNIT_ID
-                and self.register == self.read_plan.offset((zone, _TARGET)))
+        if self.entry_id != entry_id or self.read_plan.entry_id != entry_id or self.zone != zone:
+            return False
+        key = (zone, _TARGET)
+        if self.automatic_profile is True:
+            unit = self.read_plan.connection.unit
+            return (type(unit) is int and 1 <= unit <= 247 and type(self.register) is int
+                    and self.register == room_profile_offset(zone) == self.read_plan.profile_zone_offset(key))
+        return (self.read_plan.connection.unit == UNIT_ID
+                and self.register == self.read_plan.local_zone_offset(key))
 
 
 # Owner-accepted room protocol; normal polling still uses FC03 only.
@@ -65,7 +73,7 @@ def _room_target_frame(request: RoomSetpoint, binding: RoomTargetBinding) -> tup
     # Allow floating-point noise without rounding to a different step.
     if abs(scaled - raw) > 1e-8 or not binding.limits.accepts(raw):
         raise ValueError("Roth room setpoint not applied: temperature outside the approved range or step")
-    payload = struct.pack(">BBHH", UNIT_ID, _WRITE_ROOM_SINGLE_REGISTER, binding.register, raw)
+    payload = struct.pack(">BBHH", binding.read_plan.connection.unit, _WRITE_ROOM_SINGLE_REGISTER, binding.register, raw)
     return raw, payload + struct.pack("<H", modbus_crc16(payload))
 
 
@@ -127,6 +135,14 @@ async def async_write_room_target(
 ) -> Reading:
     """Confirm one explicit request on the mapped register, writing only a change."""
     wanted, frame = _room_target_frame(request, binding)
+    unit = binding.read_plan.connection.unit
+
+    async def read_target(reader, writer):
+        key = (request.zone, _TARGET)
+        _guard_send(writer, key, _read_frame(binding.register, unit=unit), is_active, unit=unit,
+                    read_plan=binding.read_plan)
+        await writer.drain()
+        return await _read_response(reader, unit=unit)
 
     async def check():
         await authorize()
@@ -149,6 +165,16 @@ async def async_write_room_target(
 
         try:
             await check()
+            if binding.automatic_profile is True:
+                try:
+                    async with asyncio.timeout(6):
+                        before = await read_target(reader, writer)
+                except (OSError, asyncio.IncompleteReadError, ValueError) as err:
+                    raise ValueError('Roth room setpoint not sent: no valid fresh target') from err
+                if before.quality is not Quality.VALID or not binding.limits.accepts(before.value):
+                    raise ValueError('Roth room setpoint not sent: no valid fresh target')
+                send_change = before.value != wanted
+                await check()
             try:
                 async with asyncio.timeout(10):
                     if send_change:
@@ -156,15 +182,15 @@ async def async_write_room_target(
                         writer.write(frame)
                         await writer.drain()
                         header = await reader.readexactly(2)
-                        remainder = 3 if header == bytes((UNIT_ID, _WRITE_ROOM_SINGLE_REGISTER | 0x80)) else 6
+                        remainder = 3 if header == bytes((unit, _WRITE_ROOM_SINGLE_REGISTER | 0x80)) else 6
                         if header + await reader.readexactly(remainder) != frame:
                             raise ValueError("unexpected RTU write response")
                     if send_change:
                         await check()
-                    key = (request.zone, _TARGET)
-                    _guard_send(writer, key, _read_frame(binding.register), is_active, read_plan=binding.read_plan)
-                    await writer.drain()
-                    reading = await _read_response(reader)
+                    if binding.automatic_profile is True and not send_change:
+                        reading = before
+                    else:
+                        reading = await read_target(reader, writer)
                     await check()
             except (OSError, asyncio.IncompleteReadError, ValueError) as err:
                 raise ValueError("Roth room setpoint result unknown: no valid controller readback") from err
@@ -189,7 +215,7 @@ async def async_validate_read_connection(connection: ReadConnection, lock: async
             readings = await async_read_mapped((MASTER_CONFIGURED_KEY,), lock, lambda: True, connection=connection)
     except TimeoutError:
         return False
-    return readings[MASTER_CONFIGURED_KEY].quality is Quality.VALID
+    return valid_configured_mode(readings[MASTER_CONFIGURED_KEY])
 
 
 async def async_read_mapped(

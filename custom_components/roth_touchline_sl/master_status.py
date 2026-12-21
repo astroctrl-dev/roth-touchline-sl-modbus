@@ -41,8 +41,9 @@ FIELDS = {
     "technical_serial": "Technical serial number", "bootloader_version": "Bootloader version",
 }
 _W = MasterWord
+_CONFIGURED_MODES = {0: "Heat", 1: "Cool", 2: "Auto"}
 _SINGLE = {
-    _W.CONFIGURED_MODE: ("configured_mode", {0: "Heat", 1: "Cool", 2: "Auto"}),
+    _W.CONFIGURED_MODE: ("configured_mode", _CONFIGURED_MODES),
     _W.ACTUAL_DIRECTION: ("actual_direction", {0: "Heating", 1: "Cooling"}),
     _W.PUMP: ("pump", {0: "Off", 1: "On"}),
     _W.QUICK_ACTION: ("quick_action", {0: "Normal", 1: "Holiday", 2: "Eco", 3: "Comfort"}),
@@ -58,6 +59,11 @@ _COMPOSITES = {
 _GROUP = {word: field for field, words in _COMPOSITES.items() for word in words}
 _CACHED_SINGLES = {field: labels for word, (field, labels) in _SINGLE.items() if word is not _W.PUMP}
 _CACHED_GROUPS = ('firmware_build', 'firmware_version', 'technical_serial')
+
+
+def valid_configured_mode(reading: Reading) -> bool:
+    """A well-formed reply alone does not establish a valid Master mode."""
+    return valid_uint16(reading) in _CONFIGURED_MODES
 
 
 def _clock_text(year: int, month: int, day: int, hour: int, minute: int, second: int | None = None) -> str | None:

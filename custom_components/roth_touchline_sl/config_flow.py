@@ -7,13 +7,14 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
 
-from .const import (CONF_ALLOW_FLOOR_CHANGES, CONF_FLOOR_ZONES, CONF_HOST, CONF_NAME_LANGUAGE, CONF_PORT,
+from .const import (CONF_ALLOW_FLOOR_CHANGES, CONF_CONFIRMED_BMS_EPOCH, CONF_CONFIRM_BMS_FIRMWARE,
+                    CONF_FLOOR_ZONES, CONF_HOST, CONF_NAME_LANGUAGE, CONF_PORT,
                     CONF_ROOM_ZONE_RANGE, CONF_ROOM_ZONE_SELECTION, CONF_SOURCE_PROFILE, CONF_UNIT, CONF_ZONES,
                     DEFAULT_NAME_LANGUAGE, DOMAIN, OWNER_RTU_PROFILE, SUPPORTED_NAME_LANGUAGES)
 from .floor_change import floor_changes_allowed
-from .network_settings import DEFAULT_READ_UNIT, ReadConnection, route_updates
+from .network_settings import DEFAULT_READ_UNIT, ROUTE_EPOCH, ReadConnection, route_updates
 from .owner_rtu import async_validate_read_connection
-from .zone_selection import parse_room_selection
+from .zone_selection import parse_room_selection, saved_primary_selection
 
 
 def _selection(user_input, *, previous_floors=()):
@@ -38,10 +39,16 @@ def _network_fields(values):
             for key, field_type in _NETWORK_FIELD_TYPES.items()}
 
 
+def _confirmation_field(values):
+    return {vol.Optional(CONF_CONFIRM_BMS_FIRMWARE, default=values.get(CONF_CONFIRM_BMS_FIRMWARE) is True): bool}
+
+
 def _schema(*, setup, zones, room_range, language, allow_floor_changes=False, network=None):
     fields = _network_fields(network or {}) if setup else {
         vol.Optional(CONF_ALLOW_FLOOR_CHANGES, default=allow_floor_changes): bool,
     }
+    if setup:
+        fields.update(_confirmation_field(network or {}))
     fields[vol.Optional(CONF_ZONES, default=zones)] = str
     fields[vol.Optional(CONF_ROOM_ZONE_RANGE, default=room_range)] = str
     fields[vol.Required(CONF_NAME_LANGUAGE, default=language)] = selector.SelectSelector(
@@ -72,13 +79,18 @@ class RothConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except (ValueError, vol.Invalid) as err:
                 errors["base"] = str(err)
             else:
-                if await self._validate_connection(connection):
+                if user_input.get(CONF_CONFIRM_BMS_FIRMWARE) is not True:
+                    errors["base"] = "confirm_bms_firmware"
+                elif await self._validate_connection(connection):
                     await self.async_set_unique_id(OWNER_RTU_PROFILE)
                     self._abort_if_unique_id_configured()
+                    route = route_updates({}, connection)
                     return self.async_create_entry(title="Roth Touchline SL", data={
-                        CONF_SOURCE_PROFILE: OWNER_RTU_PROFILE, **route_updates({}, connection), **settings,
+                        CONF_SOURCE_PROFILE: OWNER_RTU_PROFILE, **route, **settings,
+                        CONF_CONFIRMED_BMS_EPOCH: route[ROUTE_EPOCH],
                     })
-                errors["base"] = "cannot_connect"
+                else:
+                    errors["base"] = "cannot_connect"
         values = user_input or {}
         return self.async_show_form(step_id="user", data_schema=_schema(
             setup=True, zones=values.get(CONF_ZONES, ""),
@@ -96,19 +108,29 @@ class RothConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = str(err)
             else:
                 if await self._validate_connection(connection):
+                    updates = route_updates(entry.data, connection)
+                    if user_input.get(CONF_CONFIRM_BMS_FIRMWARE) is True:
+                        updates[CONF_CONFIRMED_BMS_EPOCH] = updates.get(ROUTE_EPOCH, entry.data.get(ROUTE_EPOCH))
                     return self.async_update_reload_and_abort(
-                        entry, data_updates=route_updates(entry.data, connection), reload_even_if_entry_is_unchanged=False,
+                        entry, data_updates=updates, reload_even_if_entry_is_unchanged=False,
                     )
                 errors["base"] = "cannot_connect"
+        values = user_input or saved
         return self.async_show_form(step_id="reconfigure", errors=errors,
-                                    data_schema=vol.Schema(_network_fields(user_input or saved)))
+                                    data_schema=vol.Schema({**_network_fields(values), **_confirmation_field(values)}))
 
     class OptionsFlow(config_entries.OptionsFlow):
         async def async_step_init(self, user_input=None):
             errors = {}
             current = {**self.config_entry.data, **self.config_entry.options}
+            try:
+                zones = saved_primary_selection(self.config_entry.data, self.config_entry.options)
+            except ValueError as err:
+                zones = ""
+                if user_input is None:
+                    errors["base"] = str(err)
             values = {
-                CONF_ZONES: current.get(CONF_ROOM_ZONE_SELECTION, ", ".join(current.get(CONF_ZONES, []))),
+                CONF_ZONES: zones,
                 CONF_ROOM_ZONE_RANGE: current.get(CONF_ROOM_ZONE_RANGE, ""),
                 CONF_NAME_LANGUAGE: current.get(CONF_NAME_LANGUAGE, DEFAULT_NAME_LANGUAGE),
                 CONF_ALLOW_FLOOR_CHANGES: floor_changes_allowed(self.config_entry),

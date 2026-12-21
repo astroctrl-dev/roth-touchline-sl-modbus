@@ -36,7 +36,9 @@ class LocalAuthority:
         self._executor = executor
 
     def reviewed_grant(self, coordinator) -> LocalGrant | None:
-        grant = self._loaded.current(self._snapshot, now=time())
+        return self._reviewed_grant(coordinator, self._loaded.current(self._snapshot, now=time()))
+
+    def _reviewed_grant(self, coordinator, grant: LocalGrant | None) -> LocalGrant | None:
         entry = coordinator._control_entry
         if (grant is None or entry is None or not coordinator._read_route_is_current()
                 or (grant.model, grant.firmware) != (CONTROL_MODEL, CONTROL_FIRMWARE)
@@ -46,7 +48,15 @@ class LocalAuthority:
         return grant
 
     def current(self, coordinator, zone: str, operation: str) -> LocalGrant | None:
-        grant = self.reviewed_grant(coordinator)
+        return self._scoped_grant(coordinator, zone, operation, self.reviewed_grant(coordinator), revoke_mismatch=True)
+
+    def can_advertise(self, coordinator, zone: str, operation: str) -> bool:
+        """Project loaded eligibility only; this is not point-of-write authority."""
+        grant = self._reviewed_grant(coordinator, self._loaded.peek(self._snapshot, now=time()))
+        return self._scoped_grant(coordinator, zone, operation, grant, revoke_mismatch=False) is not None
+
+    def _scoped_grant(self, coordinator, zone: str, operation: str, grant: LocalGrant | None, *,
+                      revoke_mismatch: bool) -> LocalGrant | None:
         if grant is None:
             return None
         now = time()
@@ -55,7 +65,8 @@ class LocalAuthority:
             return None
         serial, firmware = master
         if (serial, firmware) != (grant.serial, grant.firmware):
-            self._loaded.revoke()
+            if revoke_mismatch:
+                self._loaded.revoke()
             return None
         entry = coordinator._control_entry
         if not grant.permits(entry_id=entry.entry_id, connection=coordinator._read_connection,

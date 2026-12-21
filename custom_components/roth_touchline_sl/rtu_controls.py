@@ -38,7 +38,8 @@ def control_resolver_for_entry(hass, coordinator) -> MasterResolver:
     store = Store(hass, 1, f'{DOMAIN}.{grant.entry_id}.control_identity', atomic_writes=True)
 
     def scoped_current(zone):
-        return authority.current(coordinator, zone, FLOOR_SCOPE) is grant
+        return (coordinator.local_read_offset(zone, MeasurementKind.FLOOR_MEASURED) is not None
+                and authority.current(coordinator, zone, FLOOR_SCOPE) is grant)
 
     async def authorize(zone):
         await authority.require_current(coordinator, zone, FLOOR_SCOPE, grant)
@@ -47,7 +48,7 @@ def control_resolver_for_entry(hass, coordinator) -> MasterResolver:
                                  entry_id=grant.entry_id, cache=ControlIdentityCache(store),
                                  scoped_current=scoped_current, authorize=authorize,
                                  check_grant_file=authority.require_unchanged_grant_file,
-                                 read_offset=coordinator.read_offset,
+                                 read_offset=coordinator.local_read_offset,
                                  peer_is_current=lambda writer: peer_matches_grant(writer, grant))
     return MasterResolver({grant.entry_id: master}, {model: profile}, floor_scope_is_current=scoped_current)
 

@@ -13,16 +13,17 @@ from uuid import uuid4
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import CONF_SOURCE_PROFILE, DOMAIN, MeasurementKind, OWNER_RTU_PROFILE, Quality
+from .const import CONF_CONFIRMED_BMS_EPOCH, CONF_SOURCE_PROFILE, DOMAIN, MeasurementKind, OWNER_RTU_PROFILE, Quality
 from .commissioning import LocalAuthority, ROOM_REQUESTS, ROOM_SCOPE, peer_matches_grant
 from .controls import BoundControls, _tenths
 from .floor_details import FLOOR_DETAIL_KINDS, FloorDetails, valid_uint16
 from .inclusion import Attribution, CandidateAddress, Observation, classify_owner_measured_word
 from .model import Reading
 from .naming import stable_sensor_id
-from .network_settings import ReadConnection
+from .network_settings import ROUTE_EPOCH, ReadConnection, valid_route_epoch
 from .owner_rtu import RoomSetpoint, RoomTargetBinding, async_read_mapped, async_write_room_target
 from .read_plan import ReadPlan, compile_read_plan
+from .room_profile import room_profile_offset
 from .rtu_controls import ZoneRegisters, control_resolver_for_entry
 from .system_overview import SystemOverview
 
@@ -108,6 +109,9 @@ class RothCoordinator(DataUpdateCoordinator):
     def read_offset(self, zone: str, kind: MeasurementKind | int) -> int | None:
         return self._read_plan.offset((zone, kind))
 
+    def local_read_offset(self, zone: str, kind: MeasurementKind) -> int | None:
+        return self._read_plan.local_zone_offset((zone, kind))
+
     def room_present(self, zone: str) -> bool:
         zone = zone.upper()
         room = MeasurementKind.ROOM_MEASURED.value
@@ -118,7 +122,9 @@ class RothCoordinator(DataUpdateCoordinator):
         if (not self._is_active() or zone not in self.room_zones or zone not in self.target_zones
                 or not self.room_present(zone)):
             return None
-        if self.read_offset(zone, MeasurementKind.ROOM_TARGET) is None:
+        target = (zone, MeasurementKind.ROOM_TARGET)
+        if (self._read_plan.local_zone_offset(target) is None
+                and self._read_plan.profile_zone_offset(target) is None):
             return None
         key = 'site_' + stable_sensor_id(zone, MeasurementKind.ROOM_TARGET.value)
         state = self.model.inventory.get(key)
@@ -143,17 +149,76 @@ class RothCoordinator(DataUpdateCoordinator):
     def _room_grant(self, zone: str):
         return self._authority.current(self, zone, ROOM_SCOPE) if self._authority is not None else None
 
+    def _confirmed_room_offset(self, zone: str) -> int | None:
+        """Bind a detected room to its confirmed route, not to cached target data."""
+        if not self._read_route_is_current():
+            return None
+        data = self._control_entry.data
+        epoch = data.get(ROUTE_EPOCH)
+        offset = room_profile_offset(zone)
+        if (not valid_route_epoch(epoch) or data.get(CONF_CONFIRMED_BMS_EPOCH) != epoch
+                or offset is None or self._read_plan.profile_zone_offset((zone, MeasurementKind.ROOM_TARGET)) != offset
+                or zone not in self._read_plan.selected_zones or not self.room_present(zone)):
+            return None
+        return offset
+
     def room_target_limits(self, zone: str):
+        if self._confirmed_room_offset(zone) is not None:
+            return ROOM_REQUESTS
+        if self.local_read_offset(zone, MeasurementKind.ROOM_TARGET) is None:
+            return None
         return ROOM_REQUESTS if self._room_grant(zone) is not None and self._reported_room_target(zone) is not None else None
 
     def room_target_is_bound(self, zone: str) -> bool:
         return self.room_target_limits(zone) is not None
 
+    def room_target_display_limits(self, zone: str):
+        """Show capability from loaded evidence; a service must check a fresh target before sending."""
+        if self._confirmed_room_offset(zone) is not None:
+            return ROOM_REQUESTS
+        if (self._authority is None or self._reported_room_target(zone) is None
+                or self.local_read_offset(zone, MeasurementKind.ROOM_TARGET) != ZoneRegisters.for_zone(zone).room
+                or not self._authority.can_advertise(self, zone, ROOM_SCOPE)):
+            return None
+        return ROOM_REQUESTS
+
     async def async_set_room_target(self, request: RoomSetpoint, *, single_entity_selected: bool = False,
                                     selector_is_current: Callable[[], bool] | None = None) -> None:
         if single_entity_selected is not True or selector_is_current is None:
             raise PermissionError('Roth room setpoint not applied: select exactly one room entity')
-        await self._async_set_commissioned_room_target(request, selector_is_current)
+        offset = self._confirmed_room_offset(request.zone)
+        if offset is not None:
+            await self._async_set_profile_room_target(request, selector_is_current, offset)
+        else:
+            await self._async_set_commissioned_room_target(request, selector_is_current)
+
+    async def _async_set_profile_room_target(self, request: RoomSetpoint, selector_is_current, offset: int) -> None:
+        wanted = _tenths(request.temperature_c)
+        if not ROOM_REQUESTS.accepts(wanted):
+            raise ValueError('Roth room setpoint not applied: outside approved bounds or step')
+        connection = self._read_connection
+        generation = self.generation
+        epoch = self._control_entry.data.get(ROUTE_EPOCH)
+
+        def active() -> bool:
+            return (request.entry_id == self.config_entry_id and self.generation == generation
+                    and self._control_entry.data.get(ROUTE_EPOCH) == epoch
+                    and selector_is_current() is True and self._confirmed_room_offset(request.zone) == offset)
+
+        async def authorize():
+            if not active():
+                raise PermissionError('Roth room setpoint not sent: selected room or equipment changed')
+
+        async def connect():
+            return await asyncio.open_connection(connection.host, connection.port)
+
+        binding = RoomTargetBinding(self.config_entry_id, request.zone, offset, ROOM_REQUESTS, connect,
+                                    self._read_plan, automatic_profile=True)
+        reading = await async_write_room_target(
+            request, binding, self._transport_lock, active,
+            accept_effective_readback=True, authorize=authorize,
+        )
+        self._publish_room_result(request, reading, ROOM_REQUESTS, wanted, active)
 
     async def _async_set_commissioned_room_target(self, request: RoomSetpoint,
                                                   selector_is_current: Callable[[], bool]) -> None:
@@ -161,7 +226,7 @@ class RothCoordinator(DataUpdateCoordinator):
         limits = self.room_target_limits(request.zone)
         if grant is None or limits is None or grant.entry_id != request.entry_id:
             raise PermissionError('Roth room setpoint not applied: no available reported target on the commissioned route')
-        offset = self.read_offset(request.zone, MeasurementKind.ROOM_TARGET)
+        offset = self.local_read_offset(request.zone, MeasurementKind.ROOM_TARGET)
         if offset is None or offset != ZoneRegisters.for_zone(request.zone).room:
             raise PermissionError('Roth room setpoint not applied: unsupported target register')
         wanted = _tenths(request.temperature_c)
@@ -195,6 +260,9 @@ class RothCoordinator(DataUpdateCoordinator):
             reported_target=lambda: self._reported_room_target(request.zone), accept_effective_readback=True,
             authorize=authorize,
         )
+        self._publish_room_result(request, reading, limits, wanted, active)
+
+    def _publish_room_result(self, request: RoomSetpoint, reading: Reading, limits, wanted: int, active) -> None:
         if not active():
             raise ValueError('Roth room setpoint result unknown: selected room changed before confirmation')
         if not limits.accepts(reading.value):
@@ -371,14 +439,16 @@ class RothCoordinator(DataUpdateCoordinator):
     def _queue_measurement(self, zone: str, kind: MeasurementKind, reading: Reading) -> None:
         identity = "site_" + stable_sensor_id(zone, kind.value)
         self._freshness_sequence += 1
+        offset = self.read_offset(zone, kind)
+        confirmed_profile = (kind in (MeasurementKind.ROOM_MEASURED, MeasurementKind.FLOOR_MEASURED)
+                             and offset is not None and self.local_read_offset(zone, kind) is None)
         if kind is not MeasurementKind.ROOM_TARGET:
             reason = reading.quality.value
             if reading.quality is Quality.VALID:
-                reason = classify_owner_measured_word(reading.value)
+                reason = classify_owner_measured_word(reading.value, confirmed_profile=confirmed_profile)
             self.measurement_diagnostics[(zone, kind)] = (reading.value, reason, self._freshness_sequence)
         established = self.model.inventory.get(identity)
         if reading.quality is Quality.VALID:
-            offset = self.read_offset(zone, kind)
             if offset is None:
                 return
             parent, module = f"rtu-entry:{self.config_entry_id}", "configured-entry"
@@ -402,7 +472,7 @@ class RothCoordinator(DataUpdateCoordinator):
             attr = established.attribution
         self._observations.append((Observation(attr, reading.value, reading.quality.value,
                                                reading.quality is Quality.VALID,
-                                               self._freshness_sequence), None, None))
+                                               self._freshness_sequence, confirmed_profile=confirmed_profile), None, None))
 
     async def _async_read_demand(self, word: int, rooms: tuple[str, ...]):
         key = (rooms[0], MeasurementKind.ZONE_HEAT_DEMAND)

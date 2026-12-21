@@ -4,6 +4,7 @@ from math import isfinite
 from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACAction, HVACMode
 from homeassistant.const import UnitOfTemperature
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.temperature import display_temp
 
 from .const import DOMAIN, MeasurementKind
 from .naming import stable_sensor_id
@@ -57,16 +58,27 @@ class RothRoomClimate(ClimateEntity):
         self._attr_unique_id = f"{zone_key}:room_climate"
         self._attr_device_info = zone_device_info(self._entry_id, zone)
         self._target_supported = zone in coordinator.target_zones
-        # HA needs this feature to publish and display a reported target.
-        # Normal entries can display the target but still refuse requests.
+        self._report_only_target = (self._target_supported
+                                    and coordinator.local_read_offset(zone, _TARGET) is None
+                                    and coordinator.read_offset(zone, _TARGET) is not None)
+        # Keep legacy feature advertisement outside the commissioned S01 change.
         self._attr_supported_features = (
             ClimateEntityFeature.TARGET_TEMPERATURE
-            if self._target_supported and coordinator._is_active() and coordinator.room_present(zone)
+            if zone != "S01" and self._target_supported and coordinator._is_active() and coordinator.room_present(zone)
+            and coordinator.local_read_offset(zone, _TARGET) is not None
             else ClimateEntityFeature(0)
         )
 
+    @property
+    def supported_features(self) -> ClimateEntityFeature:
+        if (self._zone == "S01" or self._report_only_target) and self._room_limits() is not None:
+            return ClimateEntityFeature.TARGET_TEMPERATURE
+        return self._attr_supported_features
+
     def _room_limits(self):
-        limits = getattr(self._coordinator, 'room_target_limits', None)
+        display_checked = self._zone == 'S01' or self._report_only_target
+        name = 'room_target_display_limits' if display_checked else 'room_target_limits'
+        limits = getattr(self._coordinator, name, None)
         return limits(self._zone) if limits is not None else None
 
     @property
@@ -136,11 +148,20 @@ class RothRoomClimate(ClimateEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, str | float | None]:
-        return {
-            "reported_room_target_c": self.native_target_temperature,
+        target = self.native_target_temperature
+        attributes = {
+            "reported_room_target_c": target,
             "master_mode": self._coordinator.room_master_mode(self._zone),
             "master_mode_source": "Configured Roth Master (FC03 register 19); read-only context",
         }
+        if ((self._report_only_target or (self._zone == "S01" and self._target_supported
+                and self._coordinator.local_read_offset(self._zone, _TARGET) is not None))
+                and not self.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE):
+            # Core omits target state and step without the write feature. Add
+            # just the state fields; keep Core's display-unit conversion.
+            attributes["temperature"] = display_temp(self.hass, target, UnitOfTemperature.CELSIUS, 0.1)
+            attributes["target_temp_step"] = 0.1
+        return attributes
 
     @property
     def available(self) -> bool:

@@ -87,6 +87,17 @@ def _local_path(config_dir: Path, entry_id: str, *, grant: bool) -> Path:
     return config_dir / f'roth_touchline_sl_{suffix}_{_entry_id(entry_id)}.json'
 
 
+def local_read_map_is_absent(config_dir: Path, entry_id: str) -> bool:
+    """Do not treat a rejected file, including a symlink, as an absent map."""
+    try:
+        _local_path(config_dir, entry_id, grant=False).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def grant_stamp_matches(config_dir: Path, entry_id: str, snapshot: LocalSnapshot) -> bool:
     """One local metadata check against a validated snapshot, without following symlinks."""
     try:
@@ -259,7 +270,14 @@ class LoadedGrant:
     def revoke(self) -> None:
         self._revoked = True
 
+    def peek(self, snapshot: LocalSnapshot | None, *, now: float) -> LocalGrant | None:
+        """Read loaded eligibility without latching revocation or checking disk."""
+        if self._revoked or snapshot != self._initial or not self._grant.valid_from <= now < self._grant.expires_at:
+            return None
+        return self._grant
+
     def current(self, snapshot: LocalSnapshot | None, *, now: float) -> LocalGrant | None:
-        if snapshot != self._initial or not self._grant.valid_from <= now < self._grant.expires_at:
+        grant = self.peek(snapshot, now=now)
+        if grant is None:
             self._revoked = True
-        return None if self._revoked else self._grant
+        return grant

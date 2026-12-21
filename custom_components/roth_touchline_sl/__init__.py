@@ -6,9 +6,9 @@ from functools import partial
 import logging
 from pathlib import Path
 
-from .const import (DOMAIN, OWNER_RTU_PROFILE, CONF_SOURCE_PROFILE,
-                    CONF_ZONES, CONF_ROOM_ZONE_RANGE, CONF_ROOM_ZONE_SELECTION)
-from .network_settings import ReadConnection
+from .const import (DOMAIN, OWNER_RTU_PROFILE, CONF_CONFIRMED_BMS_EPOCH, CONF_SOURCE_PROFILE,
+                    CONF_ROOM_ZONE_RANGE)
+from .network_settings import ROUTE_EPOCH, ReadConnection, valid_route_epoch
 
 PLATFORMS = ["sensor", "climate"]
 _LOGGER = logging.getLogger(__name__)
@@ -26,10 +26,10 @@ async def async_setup_entry(hass, entry):
     from .commissioning import LocalAuthority
     from .coordinator import RothCoordinator
     from .discovery_file import DiscoveryWriter, discovery_filename, load_or_create
-    from .local_inputs import parse_read_map, read_local_snapshot
+    from .local_inputs import local_read_map_is_absent, parse_read_map, read_local_snapshot
     from .persistence import InclusionPersistence
-    from .read_plan import compile_read_plan
-    from .zone_selection import parse_room_selection
+    from .read_plan import compile_read_plan, resolve_applicable_read_profile
+    from .zone_selection import parse_room_selection, saved_primary_selection
 
     if entry.data.get(CONF_SOURCE_PROFILE) != OWNER_RTU_PROFILE:
         return False
@@ -39,10 +39,7 @@ async def async_setup_entry(hass, entry):
         return False
     settings = {**entry.data, **entry.options}
     try:
-        primary_text = settings.get(CONF_ROOM_ZONE_SELECTION)
-        if primary_text is None:
-            primary_text = ", ".join(settings.get(CONF_ZONES, []))
-        primary = parse_room_selection(primary_text)
+        primary = parse_room_selection(saved_primary_selection(entry.data, entry.options))
         extra = parse_room_selection(settings.get(CONF_ROOM_ZONE_RANGE, ""))
     except (TypeError, ValueError):
         return False
@@ -79,8 +76,14 @@ async def async_setup_entry(hass, entry):
             local_map = parse_read_map(snapshot)
         except (ValueError, RecursionError):
             _LOGGER.warning("Roth local read map is invalid; polling Master telemetry only")
+    applicable_profile = None
+    epoch = entry.data.get(ROUTE_EPOCH)
+    if (snapshot is None and valid_route_epoch(epoch) and entry.data.get(CONF_CONFIRMED_BMS_EPOCH) == epoch
+            and await hass.async_add_executor_job(local_read_map_is_absent, Path(path).parent, entry.entry_id)):
+        applicable_profile = resolve_applicable_read_profile(entry.entry_id, read_connection)
     read_plan = compile_read_plan(entry.entry_id, read_connection, local_map,
-                                  selected_rooms=room_zones, excluded=document.excluded)
+                                  selected_rooms=room_zones, excluded=document.excluded,
+                                  applicable_profile=applicable_profile, thermostat_zones=primary.zones)
     grant_snapshot = await hass.async_add_executor_job(
         partial(read_local_snapshot, Path(path).parent, entry.entry_id, grant=True))
     authority = None

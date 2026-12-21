@@ -97,7 +97,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
             zone, kind = parts
             listed = _listed_for_attachment(coordinator, *parts)
             if not listed and (not attr.owner_rtu or observation.quality != "valid"
-                               or classify_owner_measured_word(observation.value)
+                               or classify_owner_measured_word(observation.value,
+                                                               confirmed_profile=observation.confirmed_profile)
                                not in ("valid", OWNER_MEASURED_PRESENCE_ONLY)):
                 continue
             prior = model.inventory.get(attr.key)

@@ -14,10 +14,12 @@ OWNER_MEASURED_PRESENCE_ONLY = "presence_without_current_temperature"
 OWNER_MEASURED_NO_PRESENCE = "word_does_not_establish_presence"
 
 
-def classify_owner_measured_word(raw: object) -> str:
-    """Classify a successful mapped word before any temperature conversion."""
+def classify_owner_measured_word(raw: object, *, confirmed_profile: bool = False) -> str:
+    """Apply product display bands, not Roth fault-code meanings."""
     if type(raw) is not int or not 0 <= raw <= 65535:
         return "invalid"
+    if confirmed_profile:
+        return "valid" if raw <= 1999 else "invalid" if raw <= 3000 else "fault"
     if raw <= OWNER_MEASURED_DISPLAY_MAX:
         return "valid"
     if raw <= OWNER_MEASURED_PRESENCE_MAX:
@@ -67,6 +69,7 @@ class Observation:
     quality: str = "missing"
     parent_present: bool | None = None
     freshness: int | None = None
+    confirmed_profile: bool = False
 
 @dataclass
 class IdentityState:
@@ -108,7 +111,8 @@ class InclusionModel:
             if observation.quality != "valid" or observation.parent_present is not True:
                 return ()
             if attr.owner_rtu:
-                if classify_owner_measured_word(observation.value) not in ("valid", OWNER_MEASURED_PRESENCE_ONLY):
+                if classify_owner_measured_word(observation.value, confirmed_profile=observation.confirmed_profile) not in (
+                        "valid", OWNER_MEASURED_PRESENCE_ONLY):
                     return ()
             elif not (type(observation.value) is int and 0 <= observation.value <= 1999):
                 return ()
@@ -275,7 +279,7 @@ class InclusionModel:
                 state.freshness_floor=max(state.freshness_floor,obs.freshness)
                 state.available=False; state.value=None; state.quality="invalid"; return
             if a.owner_rtu:
-                band = classify_owner_measured_word(raw)
+                band = classify_owner_measured_word(raw, confirmed_profile=obs.confirmed_profile)
                 if band in ("valid", OWNER_MEASURED_PRESENCE_ONLY):
                     state.presence_freshness = obs.freshness
                 if band != "valid":
