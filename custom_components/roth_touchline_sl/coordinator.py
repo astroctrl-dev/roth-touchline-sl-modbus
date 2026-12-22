@@ -336,14 +336,16 @@ class RothCoordinator(DataUpdateCoordinator):
         listeners.add(listener)
         return lambda: listeners.discard(listener)
 
+    def floor_mode_is_mapped(self, zone: str) -> bool:
+        """Check the active same-zone read binding without granting write authority."""
+        return (self._read_route_is_current() and self._floor_admitted(zone)
+                and self.read_offset(zone, MeasurementKind.FLOOR_MODE) == ZoneRegisters.for_zone(zone).mode)
+
     def floor_detail_attributes(self, zone: str) -> dict:
         zone = zone.upper()
-        if not self._is_active() or not self._floor_admitted(zone):
-            return {}
-        return self._floor_details[zone].attributes(
-            lower_admitted=zone in self.persistence.floor_lower_limit_admitted,
-            demand=self._heat_demand(zone, floor=True),
-        )
+        if not self._read_route_is_current() or not self._floor_admitted(zone):
+            return FloorDetails().attributes()
+        return self._floor_details[zone].attributes()
 
     def async_add_room_projection_listener(self, listener):
         self._room_projection_listeners.add(listener)
@@ -391,7 +393,7 @@ class RothCoordinator(DataUpdateCoordinator):
                 if rooms:
                     return await self._async_read_demand(word, rooms)
             elif kind in FLOOR_DETAIL_KINDS:
-                if self._floor_admitted(zone) and self._floor_details[zone].should_read(kind):
+                if self._floor_admitted(zone):
                     break
             elif zone.startswith("8ch:"):
                 slot = int(zone[4:])
@@ -423,10 +425,7 @@ class RothCoordinator(DataUpdateCoordinator):
                 continue
             if kind in FLOOR_DETAIL_KINDS:
                 if self._floor_admitted(zone):
-                    lower_proven = self._floor_details[zone].observe(kind, reading)
-                    if lower_proven and zone not in self.persistence.floor_lower_limit_admitted:
-                        self.persistence.floor_lower_limit_admitted.add(zone)
-                        self.persistence.schedule_save_if_changed()
+                    self._floor_details[zone].observe(kind, reading)
                 continue
             self._queue_measurement(zone, kind, reading)
         return readings

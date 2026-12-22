@@ -10,7 +10,7 @@ from .const import (DOMAIN, OWNER_RTU_PROFILE, CONF_CONFIRMED_BMS_EPOCH, CONF_SO
                     CONF_ROOM_ZONE_RANGE)
 from .network_settings import ROUTE_EPOCH, ReadConnection, valid_route_epoch
 
-PLATFORMS = ["sensor", "climate"]
+PLATFORMS = ["sensor", "climate", "select"]
 _LOGGER = logging.getLogger(__name__)
 
 async def async_setup(hass, _config):

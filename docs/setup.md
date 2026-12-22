@@ -6,28 +6,28 @@
 
 Use a transparent RS485-to-TCP server, not native Modbus TCP. Match the gateway's serial settings to the Master under **Service menu > Modbus**. The Roth defaults are **19200 8E1**: 19,200 baud, 8 data bits, even parity, one stop bit. Follow both manuals for terminal labels and polarity. Connect optional signal GND only if both manuals support it; the figure is not a pinout.
 
-Stop other active gateway clients before saving. See the [Roth Touchline SL Modbus RTU specification (UK, 15 July 2024)](https://www.roth-uk.com/fileadmin/user_upload/Roth_North_Europe/Images_for_Roth_North_Europe/UK/Pdf_files/Support/Firmware/Modbus_RTU_integration_UK_20240715.pdf).
+Enter your gateway host, TCP port and Master unit in Home Assistant. Use the settings for your equipment. Stop other active gateway clients before saving. See the [Roth Touchline SL Modbus RTU specification (UK, 15 July 2024)](https://www.roth-uk.com/fileadmin/user_upload/Roth_North_Europe/Images_for_Roth_North_Europe/UK/Pdf_files/Support/Firmware/Modbus_RTU_integration_UK_20240715.pdf).
 
-## Set up automatic room discovery
+## Set up reads
 
-Add **Roth Touchline SL** in Home Assistant. Enter the gateway host, TCP port and configured Master unit. Confirm your supported Gen 2 equipment once and select the zones to scan. No site-specific register map or permission file is required for automatic room discovery and setpoints on the confirmed profile.
-
-**Set-temperature note:** On the supported Gen 2 automatic profile, a detected room selected in either zone field can offer set-temperature. The ‘Additional measured-room zones and ranges (no targets)’ label does not enforce read-only behavior. Selecting a room does not issue a command. A matching explicit map takes precedence over the automatic profile. Before a command, the integration requires a valid fresh target read; if that read is missing or invalid, it sends no write.
-
-Confirm a Gen 2 Master marked **BMS/Modbus** with firmware **1.0.11** or later, and any fitted extensions with **1.0.12G** or later. The connection check reads one Master register. Selecting a zone does not establish that a thermostat is present.
+Add **Roth Touchline SL** in Home Assistant. Confirm the supported Gen 2 equipment once and select the zones to scan. Automatic reads use the confirmed supported Gen 2 profile only when no explicit map is configured. They cover selected/detected room zones; a selected detected room can expose the standard Home Assistant set-temperature action. A selection alone does not issue a command or prove a thermostat is present. An explicit per-entry read map replaces the automatic profile and must match the entry and its connection. A mismatched map does not establish room/floor coverage or fall back to automatic reads. With no configured map and no confirmed supported profile, do not infer room/floor coverage; unsupported configurations may expose only generic Master telemetry. The connection check reads one Master register.
 
 **Unavailable** does not mean zero or a current measurement. Configured operating mode, actual direction and zone demand are different signals; demand does not show actuator opening. The optional floor card uses existing measured floor sensor IDs. See the generic card template in the integration's `dashboard/` directory.
 
-## Change a room setpoint
-
-Measured room temperature and the effective setpoint are separate. An unknown target does not hide the control on a detected room. Use `climate.set_temperature` for one room entity. The software step is 0.1 °C; this does not guarantee that the controller accepts every value. A failed fresh pre-read sends no write. A changed request sends at most one write, checks the response and reads back the effective target. On a mismatch or uncertain result, check the effective setting rather than blindly retrying. HVAC mode changes are not supported.
-
 ## Upgrade the existing entry
 
-Back up your Home Assistant configuration. Keep the same entry, entity registry, options and local discovery state. Use **Reconfigure** on that entry for host, port or unit edits. Older entries with a saved host and port but no unit retain unit `1`. A route change requires a new equipment confirmation; changing back does not restore the old confirmation. Do not rely on arbitrary remapping to carry entity identity forward. Without a fresh usable reading, an established measured entity has no current value.
+Back up your Home Assistant configuration. Keep the same entry, entity registry, options and local discovery state. Use **Reconfigure** on that entry for host, port or unit edits. Older entries with a saved host and port but no unit retain unit `1`. A previously mapped entity retains its identity and history when the same Home Assistant entry, semantic channel (zone and signal kind) and validated register match. Do not rely on arbitrary remapping to carry identity forward. An established entity with no fresh usable reading has no current value. The confirmed profile and explicit-map rules above still apply. No mapping or control grant from another installation is restored. Changing the endpoint and then changing it back does not restore a previous commissioning grant.
 
 Choose a display-name language in the entry's options. **Default** uses the Home Assistant installation language when that locale or its base language is supported; otherwise it falls back to British English (`en-GB`). Choose a supported language to override it, or select **Default** to revert. Use Home Assistant's entity settings for your own display names.
 
-## What was verified
+## Room control
 
-In an offline Home Assistant test with a simulated gateway, setup, discovery scans, polling and reload sent no writes. An upgrade from a saved `0.2.7-beta.1` entry kept the selected zones, entity registry identity and user-assigned name. This did not verify physical extension behavior or an installation of the stable release.
+On the confirmed supported Gen 2 profile, use the standard Home Assistant set-temperature action for one selected, detected room. A changed target requires a fresh pre-read and effective controller readback. An unchanged target is confirmed without writing. HVAC mode changes are not supported. A room using an explicit map needs separate commissioning for any room control; a read map alone does not authorize a write.
+
+## Floor mode and limits
+
+Floor mode is under development. The selector shows **Off**, **Protection**, and **Comfort** and displays the observed mode. Selecting an option sends no write. The integration does not identify the floor sensor type or hide Protection based on detected, guessed, or configured infrared sensor type. The [Roth L-12 manual, page 19, §§2.10.3–2.10.4](https://www.roth-uk.com/fileadmin/user_upload/Roth_North_Europe/Images_for_Roth_North_Europe/UK/Pdf_files/Products/Touchline_SL/User_Manual_Roth_Touchline_SL_Controller_8ch__Master__L12__20240402_UK.pdf#page=19) lists Off/Protection/Comfort for the cabled local menu and Off/Comfort for integrated IR. It does not establish whether a Modbus Protection request would be rejected.
+
+Both stored limits are read-only. A successfully read limit is shown even when inactive; a missing or invalid limit is unknown.
+
+The only floor write is **Protection → Off** for an already commissioned cabled floor, through the existing `floor_snapshot` and `apply_floor` actions. It requires an active Home Assistant administrator, the entry's floor opt-in, a fresh one-use draft and matching effective readback from the same zone. A rejection or failed, missing, or mismatched readback is not reported as applied. Other floor transitions are not supported. No grant is shipped or restored on upgrade. Read settings, the read map and dashboard options cannot authorize floor control.

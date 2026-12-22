@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from .const import MeasurementKind
+from .floor_details import FLOOR_DETAIL_KINDS
 from .local_inputs import LocalReadMap, RoomRead
 from .master_status import MasterWord
 from .network_settings import ReadConnection
@@ -12,7 +13,8 @@ from .system_overview import ExtensionRegisters
 
 ReadKey = tuple[str, MeasurementKind | int]
 _AUTO_KINDS = frozenset({MeasurementKind.ROOM_MEASURED, MeasurementKind.ROOM_TARGET,
-                         MeasurementKind.ROOM_HUMIDITY, MeasurementKind.FLOOR_MEASURED})
+                         MeasurementKind.ROOM_HUMIDITY, MeasurementKind.FLOOR_MEASURED,
+                         *FLOOR_DETAIL_KINDS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +38,11 @@ def resolve_applicable_read_profile(entry_id: str, connection: ReadConnection) -
             channels.append(RoomRead(name, MeasurementKind.ROOM_TARGET, target))
         channels.append(RoomRead(name, MeasurementKind.ROOM_HUMIDITY, 121 + zone))
         channels.append(RoomRead(name, MeasurementKind.FLOOR_MEASURED, 73 + zone))
+        # Roth July 2024, p. 3; same logical-zone convention as the local read map.
+        # These are FC03 reads, not evidence of sensor type or control authority.
+        channels.append(RoomRead(name, MeasurementKind.FLOOR_MODE, 1656 + zone))
+        channels.append(RoomRead(name, MeasurementKind.FLOOR_UPPER_LIMIT, 1704 + zone))
+        channels.append(RoomRead(name, MeasurementKind.FLOOR_LOWER_LIMIT, 1752 + zone))
     return ApplicableReadProfile(entry_id, connection, tuple(channels))
 
 
@@ -45,8 +52,7 @@ def _profile_zone_offsets(profile: ApplicableReadProfile, selected_zones: frozen
     used = set(master_offsets)
     for row in profile.channels:
         if (row.zone not in selected_zones or row.kind not in _AUTO_KINDS
-                or (row.kind in (MeasurementKind.ROOM_HUMIDITY, MeasurementKind.FLOOR_MEASURED)
-                    and row.zone not in thermostat_zones)):
+                or (row.kind is MeasurementKind.ROOM_HUMIDITY and row.zone not in thermostat_zones)):
             continue
         key = (row.zone, row.kind)
         if (key in candidates or type(row.address) is not int or not 0 <= row.address <= 65535
@@ -54,8 +60,9 @@ def _profile_zone_offsets(profile: ApplicableReadProfile, selected_zones: frozen
             return {}  # Ambiguous or invalid supported rows fail closed.
         used.add(row.address)
         candidates[key] = row.address
-    return {key: offset for key, offset in candidates.items()
-            if (key[0], MeasurementKind.ROOM_MEASURED) in candidates}
+    return {(zone, kind): offset for (zone, kind), offset in candidates.items()
+            if (zone, MeasurementKind.ROOM_MEASURED) in candidates
+            and (kind not in FLOOR_DETAIL_KINDS or (zone, MeasurementKind.FLOOR_MEASURED) in candidates)}
 
 
 @dataclass(frozen=True, slots=True)

@@ -318,14 +318,14 @@ class RothTemperatureSensor(SensorEntity):
     def extra_state_attributes(self):
         state = self._model.inventory.get(self._identity)
         attributes = {"zone": self._zone, "measurement_kind": self._kind,
-                "quality": state.quality if state else "unavailable",
-                "raw_register_value": state.raw_value if state else None,
-                "freshness_sequence": max(state.freshness_floor, state.last_freshness) if state else None,
-                "source_profile": self.coordinator.profile,
-                "presence_evidence": "mapped_rtu_read" if state else "unknown"}
+                      "raw_register_value": state.raw_value if state else None,
+                      "freshness_sequence": max(state.freshness_floor, state.last_freshness) if state else None,
+                      "source_profile": self.coordinator.profile}
         if self._kind == MeasurementKind.FLOOR_MEASURED.value:
+            attributes.update(zone=self._zone.lower(), source_profile="rtu_over_tcp",
+                              temperature_unit=UnitOfTemperature.CELSIUS)
             attributes.update(self.coordinator.floor_detail_attributes(self._zone))
-            attributes['floor_apply_available'] = (
-                self._is_current() and self.coordinator.bound_controls.floor_is_available(self._zone.upper())
-            )
+        else:
+            attributes.update(quality=state.quality if state else "unavailable",
+                              presence_evidence="mapped_rtu_read" if state else "unknown")
         return attributes
