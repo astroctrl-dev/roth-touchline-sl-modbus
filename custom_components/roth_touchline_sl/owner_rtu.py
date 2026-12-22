@@ -220,7 +220,7 @@ async def async_validate_read_connection(connection: ReadConnection, lock: async
 
 async def async_read_mapped(
     keys: Sequence[ReadKey], lock: asyncio.Lock, is_active: Callable[[], bool], *, connection: ReadConnection,
-    read_plan: ReadPlan | None = None,
+    read_plan: ReadPlan | None = None, on_first_send: Callable[[], None] | None = None,
 ) -> dict[ReadKey, Reading]:
     """One connection per poll, one response per request, no retries or scan."""
     result = {key: Reading(None, Quality.MISSING) for key in keys}
@@ -240,6 +240,9 @@ async def async_read_mapped(
                     async with asyncio.timeout(5):
                         frame = _read_frame(offsets[key], unit=connection.unit)
                         _guard_send(writer, key, frame, is_active, unit=connection.unit, read_plan=read_plan)
+                        if on_first_send is not None:
+                            on_first_send()
+                            on_first_send = None
                         await writer.drain()
                         result[key] = await _read_response(reader, unit=connection.unit)
         except (OSError, TimeoutError, asyncio.IncompleteReadError, ValueError):

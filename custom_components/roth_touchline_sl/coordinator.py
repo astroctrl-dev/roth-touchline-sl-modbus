@@ -6,8 +6,6 @@ import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
-from itertools import cycle
 from time import monotonic
 from uuid import uuid4
 
@@ -18,10 +16,12 @@ from .commissioning import LocalAuthority, ROOM_REQUESTS, ROOM_SCOPE, peer_match
 from .controls import BoundControls, _tenths
 from .floor_details import FLOOR_DETAIL_KINDS, FloorDetails, valid_uint16
 from .inclusion import Attribution, CandidateAddress, Observation, classify_owner_measured_word
+from .master_status import MasterWord
 from .model import Reading
 from .naming import stable_sensor_id
 from .network_settings import ROUTE_EPOCH, ReadConnection, valid_route_epoch
 from .owner_rtu import RoomSetpoint, RoomTargetBinding, async_read_mapped, async_write_room_target
+from .poll_schedule import Poll, PollSchedule, compile_polls
 from .read_plan import ReadPlan, compile_read_plan
 from .room_profile import room_profile_offset
 from .rtu_controls import ZoneRegisters, control_resolver_for_entry
@@ -70,14 +70,15 @@ class RothCoordinator(DataUpdateCoordinator):
                                               confirmed=persistence.confirmed_8ch, master_cache=persistence.master_cache)
         self._floor_details = {zone: FloorDetails() for zone in self.room_zones
                                if self.read_offset(zone, floor) is not None}
-        # Roughly the former 60 s sweep when fast; never schedule a batch or
-        # immediately retry a failing key. Large/slow sweeps take longer.
-        interval = max(5.0, 60.0 / max(1, len(keys)))
-        # One scheduled sweep plus one RTU read/close timeout budget.
-        # A delayed word never borrows freshness from the other word.
-        self._demand_max_age = interval * max(1, len(keys)) + 26.0
-        super().__init__(hass, logger=_LOGGER, name="Roth Touchline SL RTU",
-                         update_interval=timedelta(seconds=interval))
+        # Keep the old freshness ceilings independent of the new cadence.
+        # Commissioned controls also use this age limit for Master identity.
+        legacy_sweep = max(60.0, 5.0 * len(keys))
+        self._demand_max_age = legacy_sweep + 26.0
+        self._poll_schedule = PollSchedule(compile_polls(
+            self._read_plan, identity_interval=legacy_sweep if authority is not None else None,
+            legacy_sweep=legacy_sweep,
+        ))
+        super().__init__(hass, logger=_LOGGER, name="Roth Touchline SL RTU")
         self._owner_hass = hass
         self.profile = OWNER_RTU_PROFILE
         self.generation = uuid4().hex
@@ -91,8 +92,8 @@ class RothCoordinator(DataUpdateCoordinator):
         # Last attempted room/floor diagnostics only; never a second admission lane.
         self.measurement_diagnostics = {}
         self._transport_lock = transport_lock
-        self._read_cycle = cycle(keys)
-        self._key_count = len(keys)
+        self._poll_task: asyncio.Task | None = None
+        self._polling = False
         self._startup_poll_deferred = False
         self._control_entry = control_entry
         self._read_connection = read_connection
@@ -105,6 +106,23 @@ class RothCoordinator(DataUpdateCoordinator):
     def set_startup_poll_deferred(self, deferred: bool) -> None:
         """Fence scheduled polls until the restored platform setup completes."""
         self._startup_poll_deferred = deferred
+
+    def start_polling(self) -> None:
+        """Start the sole scheduler after the first refresh and platform setup."""
+        if self._poll_task is None and self._read_route_is_current():
+            self._poll_task = asyncio.create_task(self._async_poll_loop())
+
+    async def _async_poll_loop(self) -> None:
+        while self._read_route_is_current():
+            now = monotonic()
+            poll, deadline = self._poll_schedule.select(now, self._poll_is_eligible, self._poll_recurs)
+            if poll is not None and not self._polling:
+                await self.async_refresh()
+                await asyncio.sleep(0)  # Let evidence and transport waiters proceed.
+            else:
+                # Discovery can change eligibility without waking the runner.
+                # Recheck it without scheduling any wire requests.
+                await asyncio.sleep(1 if self._polling else min(1.0, max(0.0, deadline - now)))
 
     def read_offset(self, zone: str, kind: MeasurementKind | int) -> int | None:
         return self._read_plan.offset((zone, kind))
@@ -359,6 +377,10 @@ class RothCoordinator(DataUpdateCoordinator):
 
     async def async_drain(self) -> None:
         """Called after authority revocation; no new sends or mirror requests."""
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            await asyncio.gather(self._poll_task, return_exceptions=True)
+            self._poll_task = None
         self._room_projection_listeners.clear()
         self._floor_demand_listeners.clear()
         self._room_humidity.clear()
@@ -381,31 +403,63 @@ class RothCoordinator(DataUpdateCoordinator):
         self._observations.clear()
         return observations
 
+    def _poll_is_eligible(self, poll: Poll) -> bool:
+        zone, kind = poll.keys[0]
+        if kind is MeasurementKind.ZONE_HEAT_DEMAND:
+            word, _ = self._read_plan.demand[zone]
+            return bool(self._eligible_demand_zones(word))
+        if kind in FLOOR_DETAIL_KINDS:
+            return self._floor_admitted(zone)
+        if zone.startswith("8ch:"):
+            slot = int(zone[4:])
+            return kind == self._read_plan.extensions[slot].rf or slot in self.system_overview.confirmed_slots
+        return zone == "master" or kind is MeasurementKind.ROOM_MEASURED or self.room_present(zone)
+
+    def _poll_recurs(self, poll: Poll) -> bool:
+        return not poll.identity or (
+            self._authority is not None and self._authority.reviewed_grant(self) is not None
+        )
+
     async def _async_update_data(self):
-        if self._startup_poll_deferred or not self._read_route_is_current():
+        if self._startup_poll_deferred or self._polling or not self._read_route_is_current():
             return {}
-        for _ in range(self._key_count):
-            key = next(self._read_cycle)
-            zone, kind = key
+        poll, _ = self._poll_schedule.select(monotonic(), self._poll_is_eligible, self._poll_recurs)
+        if poll is None:
+            return {}
+        first_send = None
+        resolved = False
+
+        def sent():
+            nonlocal first_send
+            first_send = monotonic()
+
+        self._polling = True
+        try:
+            zone, kind = poll.keys[0]
             if kind is MeasurementKind.ZONE_HEAT_DEMAND:
                 word, _ = self._read_plan.demand[zone]
-                rooms = self._eligible_demand_zones(word)
-                if rooms:
-                    return await self._async_read_demand(word, rooms)
-            elif kind in FLOOR_DETAIL_KINDS:
-                if self._floor_admitted(zone):
-                    break
-            elif zone.startswith("8ch:"):
-                slot = int(zone[4:])
-                if kind == self._read_plan.extensions[slot].rf or slot in self.system_overview.confirmed_slots:
-                    break
-            elif zone == "master" or kind is MeasurementKind.ROOM_MEASURED or self.room_present(zone):
-                break
-        else:
-            return {}
-        # Advance before awaiting so timeout/failure cannot stall later keys.
-        readings = await async_read_mapped((key,), self._transport_lock, self._read_route_is_current,
-                                           connection=self._read_connection, read_plan=self._read_plan)
+                return await self._async_read_demand(word, self._eligible_demand_zones(word))
+            readings = {}
+            for key in poll.keys:
+                if not self._read_route_is_current():
+                    return {}
+                # Keep one request per lock acquisition. A control waiting for
+                # transport need not wait for the rest of a composite field.
+                options = ({"on_first_send": sent}
+                           if first_send is None and self._poll_schedule.needs_send_time(poll) else {})
+                readings.update(await async_read_mapped(
+                    (key,), self._transport_lock, self._read_route_is_current,
+                    connection=self._read_connection, read_plan=self._read_plan, **options,
+                ))
+            published = self._publish_poll_readings(readings)
+            if poll.static and all(key in published for key in poll.keys):
+                resolved = self.system_overview.master.has_current_field_for(MasterWord(kind))
+            return published
+        finally:
+            self._poll_schedule.complete(poll, monotonic(), first_send=first_send, resolved=resolved)
+            self._polling = False
+
+    def _publish_poll_readings(self, readings):
         if not self._read_route_is_current():
             return {}
         for (zone, kind), reading in readings.items():

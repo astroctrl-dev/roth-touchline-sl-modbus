@@ -143,6 +143,11 @@ class MasterStatus:
         """Return only a current-generation value for existing consumers."""
         return self._values.get(field)
 
+    def has_current_field_for(self, word: MasterWord) -> bool:
+        """A valid current decode, not an individual word or restored value."""
+        field = _SINGLE[word][0] if word in _SINGLE else _GROUP[word]
+        return self.value(field) is not None
+
     def current_control_identity(self, max_age: float) -> tuple[str, str] | None:
         """Require current, independently observed words inside the polling window."""
         now = datetime.now(UTC)

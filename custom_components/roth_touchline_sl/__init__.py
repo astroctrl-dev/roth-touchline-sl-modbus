@@ -126,6 +126,7 @@ async def async_setup_entry(hass, entry):
         entry.async_on_unload(entry.add_update_listener(reload_on_options_change))
         if not forwarded:
             await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        coordinator.start_polling()
     except BaseException:
         if domain_data.get(entry.entry_id) is coordinator:
             if forwarded:
