@@ -77,13 +77,18 @@ async def async_setup_entry(hass, entry):
         except (ValueError, RecursionError):
             _LOGGER.warning("Roth local read map is invalid; polling Master telemetry only")
     applicable_profile = None
+    extension_probe_allowed = False
     epoch = entry.data.get(ROUTE_EPOCH)
-    if (snapshot is None and valid_route_epoch(epoch) and entry.data.get(CONF_CONFIRMED_BMS_EPOCH) == epoch
-            and await hass.async_add_executor_job(local_read_map_is_absent, Path(path).parent, entry.entry_id)):
+    map_absent = (snapshot is None and await hass.async_add_executor_job(
+        local_read_map_is_absent, Path(path).parent, entry.entry_id))
+    if (map_absent and valid_route_epoch(epoch)
+            and entry.data.get(CONF_CONFIRMED_BMS_EPOCH) == epoch):
         applicable_profile = resolve_applicable_read_profile(entry.entry_id, read_connection)
+        extension_probe_allowed = True
     read_plan = compile_read_plan(entry.entry_id, read_connection, local_map,
                                   selected_rooms=room_zones, excluded=document.excluded,
-                                  applicable_profile=applicable_profile, thermostat_zones=primary.zones)
+                                  applicable_profile=applicable_profile, thermostat_zones=primary.zones,
+                                  extension_probe_allowed=extension_probe_allowed)
     grant_snapshot = await hass.async_add_executor_job(
         partial(read_local_snapshot, Path(path).parent, entry.entry_id, grant=True))
     authority = None

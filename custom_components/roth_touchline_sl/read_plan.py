@@ -9,7 +9,7 @@ from .local_inputs import LocalReadMap, RoomRead
 from .master_status import MasterWord
 from .network_settings import ReadConnection
 from .room_profile import room_profile_offset
-from .system_overview import ExtensionRegisters
+from .system_overview import EXTENSION_REGISTERS, ExtensionRegisters
 
 ReadKey = tuple[str, MeasurementKind | int]
 _AUTO_KINDS = frozenset({MeasurementKind.ROOM_MEASURED, MeasurementKind.ROOM_TARGET,
@@ -91,7 +91,8 @@ class ReadPlan:
 def compile_read_plan(entry_id: str, connection: ReadConnection, local_map: LocalReadMap | None, *,
                       selected_rooms: Collection[str], excluded: Collection[str],
                       applicable_profile: ApplicableReadProfile | None = None,
-                      thermostat_zones: Collection[str] | None = None) -> ReadPlan:
+                      thermostat_zones: Collection[str] | None = None,
+                      extension_probe_allowed: bool = False) -> ReadPlan:
     """Bind selection separately from the wire keys admitted for this entry."""
     # The entry already parsed canonical zone tokens. Selection is not a map,
     # presence evidence, or permission to read a new register family.
@@ -100,13 +101,22 @@ def compile_read_plan(entry_id: str, connection: ReadConnection, local_map: Loca
     profile_zone_keys: frozenset[ReadKey] = frozenset()
     offsets: dict[ReadKey, int] = {('master', word): int(word) for word in MasterWord}
     demand: dict[str, tuple[int, int]] = {}
-    extensions: dict[int, ExtensionRegisters] = {}
+    # The unconfigured Master-only path probes only the three supported RF
+    # addresses. Explicit read maps retain only their declared, known slots;
+    # generated zone profiles and restricted commissioned routes get none.
     if local_map is not None and local_map.matches(entry_id, connection):
-        for slot in local_map.extension_slots:
-            registers = ExtensionRegisters(19 + slot, 366 + slot, 374 + slot, 1653 + slot)
-            extensions[slot] = registers
-            for word in (registers.rf, registers.configured, registers.actual, registers.pump):
-                offsets[(f'8ch:{slot}', word)] = word
+        slots = set(local_map.extension_slots) & set(EXTENSION_REGISTERS)
+    elif (local_map is None and extension_probe_allowed
+          and applicable_profile is not None
+          and (applicable_profile.entry_id, applicable_profile.connection) == (entry_id, connection)):
+        slots = set(EXTENSION_REGISTERS)
+    else:
+        slots = set()
+    extensions = {slot: EXTENSION_REGISTERS[slot] for slot in slots}
+    for slot, registers in extensions.items():
+        for word in (registers.rf, registers.configured, registers.actual, registers.pump):
+            offsets[(f'8ch:{slot}', word)] = word
+    if local_map is not None and local_map.matches(entry_id, connection):
         for channel in local_map.channels:
             if channel.zone not in selected_zones:
                 continue
