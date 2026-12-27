@@ -66,6 +66,16 @@ def compile_polls(plan: ReadPlan, *, identity_interval: float | None,
     return tuple(polls)
 
 
+def extension_poll_is_eligible(poll: Poll, extensions, fresh_slots) -> bool:
+    """Permit only RF confirmation probes before a slot has confirmed."""
+    zone, kind = poll.keys[0]
+    if not zone.startswith("8ch:"):
+        return False
+    slot = int(zone[4:])
+    registers = extensions.get(slot)
+    return registers is not None and (kind == registers.rf or slot in fresh_slots)
+
+
 class PollSchedule:
     """Track first attempts, one static follow-up, and one deadline per poll."""
 

@@ -21,11 +21,11 @@ from .model import Reading
 from .naming import stable_sensor_id
 from .network_settings import ROUTE_EPOCH, ReadConnection, valid_route_epoch
 from .owner_rtu import RoomSetpoint, RoomTargetBinding, async_read_mapped, async_write_room_target
-from .poll_schedule import Poll, PollSchedule, compile_polls
+from .poll_schedule import Poll, PollSchedule, compile_polls, extension_poll_is_eligible
 from .read_plan import ReadPlan, compile_read_plan
 from .room_profile import room_profile_offset
 from .rtu_controls import ZoneRegisters, control_resolver_for_entry
-from .system_overview import SystemOverview
+from .system_overview import SystemOverview, SystemSampleExpiry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,7 +58,8 @@ class RothCoordinator(DataUpdateCoordinator):
             self._demand_zones.setdefault(word, []).append(zone)
         demand_slots = {zones[0] for zones in self._demand_zones.values()}
         keys = tuple((zone, kind) for zone, kind in self._read_plan.offsets
-                     if kind is not demand or zone in demand_slots)
+                     if not zone.startswith("8ch:")
+                     and (kind is not demand or zone in demand_slots))
         self.target_zones = frozenset(zone for zone in self.room_zones - self.excluded_rooms
                                       if self.read_offset(zone, target) is not None
                                       or persistence.model.has_owner_proof("site_" + stable_sensor_id(zone, target.value)))
@@ -66,8 +67,10 @@ class RothCoordinator(DataUpdateCoordinator):
         self._room_humidity = {}
         self._demand_reports: dict[int, DemandReport] = {}
         self._demand_timers: dict[int, asyncio.TimerHandle] = {}
+        self._system_expiry_timer = SystemSampleExpiry()
         self.system_overview = SystemOverview(self._read_plan.extensions,
-                                              confirmed=persistence.confirmed_8ch, master_cache=persistence.master_cache)
+                                              confirmed=persistence.confirmed_8ch, master_cache=persistence.master_cache,
+                                              on_expire=self._system_samples_expired)
         self._floor_details = {zone: FloorDetails() for zone in self.room_zones
                                if self.read_offset(zone, floor) is not None}
         # Keep the old freshness ceilings independent of the new cadence.
@@ -377,6 +380,7 @@ class RothCoordinator(DataUpdateCoordinator):
 
     async def async_drain(self) -> None:
         """Called after authority revocation; no new sends or mirror requests."""
+        self._system_expiry_timer.close()
         if self._poll_task is not None:
             self._poll_task.cancel()
             await asyncio.gather(self._poll_task, return_exceptions=True)
@@ -411,8 +415,8 @@ class RothCoordinator(DataUpdateCoordinator):
         if kind in FLOOR_DETAIL_KINDS:
             return self._floor_admitted(zone)
         if zone.startswith("8ch:"):
-            slot = int(zone[4:])
-            return kind == self._read_plan.extensions[slot].rf or slot in self.system_overview.confirmed_slots
+            return extension_poll_is_eligible(poll, self._read_plan.extensions,
+                                              self.system_overview.fresh_slots)
         return zone == "master" or kind is MeasurementKind.ROOM_MEASURED or self.room_present(zone)
 
     def _poll_recurs(self, poll: Poll) -> bool:
@@ -484,8 +488,29 @@ class RothCoordinator(DataUpdateCoordinator):
             self._queue_measurement(zone, kind, reading)
         return readings
 
+    def _system_samples_expired(self, _slots) -> None:
+        if self._is_active():
+            self.async_update_listeners()
+
+    def _schedule_system_expiry(self) -> None:
+        deadline = self.system_overview.freshness_deadline()
+        if deadline is not None and self._is_active():
+            self._system_expiry_timer.schedule(
+                asyncio.get_running_loop(), deadline - monotonic(), self._expire_system_samples,
+            )
+        else:
+            self._system_expiry_timer.cancel_pending()
+
+    def _expire_system_samples(self) -> None:
+        if not self._is_active():
+            return
+        self.system_overview.expire()
+        self._schedule_system_expiry()
+
     def _observe_system_word(self, offset: int, reading: Reading) -> None:
-        if self.system_overview.observe(offset, reading):
+        updated = self.system_overview.observe(offset, reading)
+        self._schedule_system_expiry()
+        if updated:
             self.persistence.master_cache = self.system_overview.master.snapshot()
             self.persistence.schedule_save_if_changed()
 
