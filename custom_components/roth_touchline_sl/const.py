@@ -37,6 +37,9 @@ class MeasurementKind(StrEnum):
     ROOM_HUMIDITY = "room_humidity"
     MASTER_CONFIGURED_MODE = "master_configured_mode"
     ZONE_HEAT_DEMAND = "zone_heat_demand"
+    ROOM_RF_SIGNAL = "rf_signal"
+    ROOM_BATTERY = "battery"
+    WINDOW_STATE = "window_state"
     ACTUATOR_OPENING = "actuator_opening"
 
 # Values are raw printed semantics; these keys are not Modbus addresses.

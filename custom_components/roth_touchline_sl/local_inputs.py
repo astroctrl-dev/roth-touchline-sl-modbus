@@ -20,8 +20,9 @@ _FLOOR = MeasurementKind.FLOOR_MEASURED
 _ROOM_TARGET = MeasurementKind.ROOM_TARGET
 _FLOOR_DETAILS = frozenset({MeasurementKind.FLOOR_MODE, MeasurementKind.FLOOR_UPPER_LIMIT,
                             MeasurementKind.FLOOR_LOWER_LIMIT})
+_ROOM_DIAGNOSTICS = frozenset({MeasurementKind.ROOM_RF_SIGNAL, MeasurementKind.ROOM_BATTERY})
 _ZONE_READS = frozenset({_ROOM, _FLOOR, _ROOM_TARGET, MeasurementKind.ROOM_HUMIDITY,
-                         MeasurementKind.ZONE_HEAT_DEMAND}) | _FLOOR_DETAILS
+                         MeasurementKind.ZONE_HEAT_DEMAND, MeasurementKind.WINDOW_STATE}) | _FLOOR_DETAILS | _ROOM_DIAGNOSTICS
 
 
 def _fields(value, required):
@@ -160,9 +161,15 @@ def _channel(value):
         raise ValueError('Unsupported local Roth read signal')
     index = int(zone[1:]) - 1
     first = {_ROOM: 23, _ROOM_TARGET: 221, _FLOOR: 74, MeasurementKind.ROOM_HUMIDITY: 122,
+             MeasurementKind.ROOM_BATTERY: 270, MeasurementKind.ROOM_RF_SIGNAL: 318,
              MeasurementKind.FLOOR_MODE: 1657, MeasurementKind.FLOOR_UPPER_LIMIT: 1705,
              MeasurementKind.FLOOR_LOWER_LIMIT: 1753}.get(kind)
-    expected = 71 + index // 16 if kind is MeasurementKind.ZONE_HEAT_DEMAND else first + index
+    if kind is MeasurementKind.ZONE_HEAT_DEMAND:
+        expected = 71 + index // 16
+    elif kind is MeasurementKind.WINDOW_STATE:
+        expected = 218 + index // 16
+    else:
+        expected = first + index
     # The file explicitly lists reviewed channels. A number in range alone never
     # adds one to the map or confirms a sensor type or control grant.
     if type(row['address']) is not int or row['address'] != expected:

@@ -52,9 +52,20 @@ def compile_polls(plan: ReadPlan, *, identity_interval: float | None,
             if word not in demand_words:
                 demand_words.add(word)
                 polls.append(Poll((key,), 10))
+    window_words = set()
+    for key in zone_keys:
+        zone, kind = key
+        if kind is Kind.WINDOW_STATE and plan.window is not None:
+            word, _ = plan.window[zone]
+            if word not in window_words:
+                window_words.add(word)
+                polls.append(Poll((key,), 30))
+
     for kind in (Kind.ROOM_MEASURED, Kind.FLOOR_MEASURED, Kind.ROOM_TARGET, Kind.ROOM_HUMIDITY):
         interval = 30 if kind in (Kind.ROOM_MEASURED, Kind.FLOOR_MEASURED) else 60
         polls.extend(Poll((key,), interval) for key in zone_keys if key[1] is kind)
+    polls.extend(Poll((key,), 300) for key in zone_keys
+                 if key[1] in (Kind.ROOM_RF_SIGNAL, Kind.ROOM_BATTERY))
     polls.extend(Poll((key,), 300) for key in zone_keys if key[1] in FLOOR_DETAIL_KINDS)
 
     for slot, words in sorted(plan.extensions.items()):
@@ -64,6 +75,16 @@ def compile_polls(plan: ReadPlan, *, identity_interval: float | None,
             if key in plan.offsets:
                 polls.append(Poll((key,), interval))
     return tuple(polls)
+
+
+def extension_poll_is_eligible(poll: Poll, extensions, fresh_slots) -> bool:
+    """Permit only RF confirmation probes before a slot has confirmed."""
+    zone, kind = poll.keys[0]
+    if not zone.startswith("8ch:"):
+        return False
+    slot = int(zone[4:])
+    registers = extensions.get(slot)
+    return registers is not None and (kind == registers.rf or slot in fresh_slots)
 
 
 class PollSchedule:

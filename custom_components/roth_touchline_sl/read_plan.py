@@ -9,11 +9,13 @@ from .local_inputs import LocalReadMap, RoomRead
 from .master_status import MasterWord
 from .network_settings import ReadConnection
 from .room_profile import room_profile_offset
-from .system_overview import ExtensionRegisters
+from .system_overview import EXTENSION_REGISTERS, ExtensionRegisters
 
 ReadKey = tuple[str, MeasurementKind | int]
 _AUTO_KINDS = frozenset({MeasurementKind.ROOM_MEASURED, MeasurementKind.ROOM_TARGET,
                          MeasurementKind.ROOM_HUMIDITY, MeasurementKind.FLOOR_MEASURED,
+                         MeasurementKind.ZONE_HEAT_DEMAND, MeasurementKind.ROOM_RF_SIGNAL,
+                         MeasurementKind.ROOM_BATTERY, MeasurementKind.WINDOW_STATE,
                          *FLOOR_DETAIL_KINDS})
 
 
@@ -38,6 +40,13 @@ def resolve_applicable_read_profile(entry_id: str, connection: ReadConnection) -
             channels.append(RoomRead(name, MeasurementKind.ROOM_TARGET, target))
         channels.append(RoomRead(name, MeasurementKind.ROOM_HUMIDITY, 121 + zone))
         channels.append(RoomRead(name, MeasurementKind.FLOOR_MEASURED, 73 + zone))
+        # Verified room-thermostat diagnostics, separate FC03 holding words.
+        channels.append(RoomRead(name, MeasurementKind.ROOM_BATTERY, 269 + zone))
+        channels.append(RoomRead(name, MeasurementKind.ROOM_RF_SIGNAL, 317 + zone))
+        # Existing local-map profile: one shared demand word per 16 zones.
+        channels.append(RoomRead(name, MeasurementKind.ZONE_HEAT_DEMAND, 71 + (zone - 1) // 16))
+        # Norway 2024-07-12 p. 2-3: one window-state word per 16 zones.
+        channels.append(RoomRead(name, MeasurementKind.WINDOW_STATE, 218 + (zone - 1) // 16))
         # Roth July 2024, p. 3; same logical-zone convention as the local read map.
         # These are FC03 reads, not evidence of sensor type or control authority.
         channels.append(RoomRead(name, MeasurementKind.FLOOR_MODE, 1656 + zone))
@@ -50,15 +59,26 @@ def _profile_zone_offsets(profile: ApplicableReadProfile, selected_zones: frozen
                           thermostat_zones: Collection[str], master_offsets: Collection[int]) -> dict[ReadKey, int]:
     candidates = {}
     used = set(master_offsets)
+    shared_kinds = {}
     for row in profile.channels:
         if (row.zone not in selected_zones or row.kind not in _AUTO_KINDS
                 or (row.kind is MeasurementKind.ROOM_HUMIDITY and row.zone not in thermostat_zones)):
             continue
         key = (row.zone, row.kind)
-        if (key in candidates or type(row.address) is not int or not 0 <= row.address <= 65535
-                or row.address in used):
+        if key in candidates or type(row.address) is not int or not 0 <= row.address <= 65535:
             return {}  # Ambiguous or invalid supported rows fail closed.
-        used.add(row.address)
+        if row.kind in (MeasurementKind.ZONE_HEAT_DEMAND, MeasurementKind.WINDOW_STATE):
+            # Shared addresses are valid only within one telemetry semantic.
+            if row.address in used:
+                return {}
+            prior_kind = shared_kinds.get(row.address)
+            if prior_kind is not None and prior_kind is not row.kind:
+                return {}
+            shared_kinds[row.address] = row.kind
+        else:
+            if row.address in used or row.address in shared_kinds:
+                return {}
+            used.add(row.address)
         candidates[key] = row.address
     return {(zone, kind): offset for (zone, kind), offset in candidates.items()
             if (zone, MeasurementKind.ROOM_MEASURED) in candidates
@@ -75,6 +95,7 @@ class ReadPlan:
     selected_zones: frozenset[str] = frozenset()
     local_zone_keys: frozenset[ReadKey] = frozenset()
     profile_zone_keys: frozenset[ReadKey] = frozenset()
+    window: Mapping[str, tuple[int, int]] | None = None
 
     def profile_zone_offset(self, key: ReadKey) -> int | None:
         """Identify generated telemetry separately; this is not control authority."""
@@ -87,11 +108,21 @@ class ReadPlan:
     def offset(self, key: ReadKey) -> int | None:
         return self.offsets.get(key)
 
+    @property
+    def legacy_sweep_keys(self) -> tuple[ReadKey, ...]:
+        """Exclude new generated projections from legacy identity-age budgeting."""
+        return tuple(key for key in self.offsets
+                     if key[1] is not MeasurementKind.WINDOW_STATE
+                     and key[1] not in (MeasurementKind.ROOM_RF_SIGNAL, MeasurementKind.ROOM_BATTERY)
+                     and not (key[1] is MeasurementKind.ZONE_HEAT_DEMAND
+                              and key in self.profile_zone_keys))
+
 
 def compile_read_plan(entry_id: str, connection: ReadConnection, local_map: LocalReadMap | None, *,
                       selected_rooms: Collection[str], excluded: Collection[str],
                       applicable_profile: ApplicableReadProfile | None = None,
-                      thermostat_zones: Collection[str] | None = None) -> ReadPlan:
+                      thermostat_zones: Collection[str] | None = None,
+                      extension_probe_allowed: bool = False) -> ReadPlan:
     """Bind selection separately from the wire keys admitted for this entry."""
     # The entry already parsed canonical zone tokens. Selection is not a map,
     # presence evidence, or permission to read a new register family.
@@ -100,13 +131,23 @@ def compile_read_plan(entry_id: str, connection: ReadConnection, local_map: Loca
     profile_zone_keys: frozenset[ReadKey] = frozenset()
     offsets: dict[ReadKey, int] = {('master', word): int(word) for word in MasterWord}
     demand: dict[str, tuple[int, int]] = {}
-    extensions: dict[int, ExtensionRegisters] = {}
+    window: dict[str, tuple[int, int]] = {}
+    # The unconfigured Master-only path probes only the three supported RF
+    # addresses. Explicit read maps retain only their declared, known slots;
+    # generated zone profiles and restricted commissioned routes get none.
     if local_map is not None and local_map.matches(entry_id, connection):
-        for slot in local_map.extension_slots:
-            registers = ExtensionRegisters(19 + slot, 366 + slot, 374 + slot, 1653 + slot)
-            extensions[slot] = registers
-            for word in (registers.rf, registers.configured, registers.actual, registers.pump):
-                offsets[(f'8ch:{slot}', word)] = word
+        slots = set(local_map.extension_slots) & set(EXTENSION_REGISTERS)
+    elif (local_map is None and extension_probe_allowed
+          and applicable_profile is not None
+          and (applicable_profile.entry_id, applicable_profile.connection) == (entry_id, connection)):
+        slots = set(EXTENSION_REGISTERS)
+    else:
+        slots = set()
+    extensions = {slot: EXTENSION_REGISTERS[slot] for slot in slots}
+    for slot, registers in extensions.items():
+        for word in (registers.rf, registers.configured, registers.actual, registers.pump):
+            offsets[(f'8ch:{slot}', word)] = word
+    if local_map is not None and local_map.matches(entry_id, connection):
         for channel in local_map.channels:
             if channel.zone not in selected_zones:
                 continue
@@ -115,11 +156,19 @@ def compile_read_plan(entry_id: str, connection: ReadConnection, local_map: Loca
             offsets[key] = channel.address
             if channel.kind is MeasurementKind.ZONE_HEAT_DEMAND:
                 demand[channel.zone] = (channel.address, (int(channel.zone[1:]) - 1) % 16)
+            elif channel.kind is MeasurementKind.WINDOW_STATE:
+                window[channel.zone] = (channel.address, (int(channel.zone[1:]) - 1) % 16)
     elif (local_map is None and applicable_profile is not None
           and (applicable_profile.entry_id, applicable_profile.connection) == (entry_id, connection)):
         primary = selected_zones if thermostat_zones is None else frozenset(thermostat_zones)
         generated = _profile_zone_offsets(applicable_profile, selected_zones, primary, offsets.values())
         profile_zone_keys = frozenset(generated)
         offsets.update(generated)
+        for (zone, kind), address in generated.items():
+            if kind is MeasurementKind.ZONE_HEAT_DEMAND:
+                demand[zone] = (address, (int(zone[1:]) - 1) % 16)
+            elif kind is MeasurementKind.WINDOW_STATE:
+                window[zone] = (address, (int(zone[1:]) - 1) % 16)
     return ReadPlan(entry_id, connection, MappingProxyType(offsets), MappingProxyType(demand),
-                    MappingProxyType(extensions), selected_zones, frozenset(local_zone_keys), profile_zone_keys)
+                    MappingProxyType(extensions), selected_zones, frozenset(local_zone_keys),
+                    profile_zone_keys, MappingProxyType(window))
