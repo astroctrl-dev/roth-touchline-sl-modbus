@@ -2,6 +2,7 @@
 from __future__ import annotations
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
 from homeassistant.const import UnitOfTemperature
+from homeassistant.helpers import device_registry
 from homeassistant.helpers.device_registry import DeviceInfo
 from .const import (DOMAIN, CONF_NAME_LANGUAGE, DEFAULT_NAME_LANGUAGE,
                     OWNER_RTU_PROFILE, MeasurementKind)
@@ -62,6 +63,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
     persistence = coordinator.persistence
     generation = coordinator.generation
     system_added: set[tuple[str, int | None]] = set()
+    demand_added: set[str] = set()
+    window_added: set[str] = set()
+    room_diagnostics_added: set[tuple[str, str]] = set()
 
     def process_evidence():
         if not _is_active_entry_generation(hass, entry.entry_id, coordinator):
@@ -126,9 +130,42 @@ async def async_setup_entry(hass, entry, async_add_entities):
         if model.snapshot() != before:
             persistence.schedule_save_if_changed()
         if profile == OWNER_RTU_PROFILE:
+            for zone in sorted(coordinator.room_zones - coordinator.excluded_rooms):
+                if (zone not in demand_added and coordinator.room_present(zone)
+                        and coordinator.read_offset(zone, MeasurementKind.ZONE_HEAT_DEMAND) is not None):
+                    demand_added.add(zone)
+                    additions.append(RothZoneDemandSensor(coordinator, zone, generation))
+        if profile == OWNER_RTU_PROFILE:
+            for zone in sorted(coordinator.room_zones - coordinator.excluded_rooms):
+                if coordinator.room_present(zone):
+                    for metric in ("rf_signal", "battery"):
+                        identity = (zone, metric)
+                        if identity not in room_diagnostics_added:
+                            room_diagnostics_added.add(identity)
+                            additions.append(RothRoomDiagnosticSensor(coordinator, zone, metric, generation))
+        if profile == OWNER_RTU_PROFILE:
+            for zone in sorted(coordinator.room_zones - coordinator.excluded_rooms):
+                if (zone not in window_added and coordinator.room_present(zone)
+                        and zone in (coordinator._read_plan.window or {})):
+                    window_added.add(zone)
+                    additions.append(RothWindowSensor(coordinator, zone, generation))
+        if profile == OWNER_RTU_PROFILE:
             overview = coordinator.system_overview
             if overview.master.admitted or overview.confirmed_slots:
-                additions.extend(_new_system_sensors(coordinator, system_added))
+                registry = device_registry.async_get(hass)
+                master_identifier = (DOMAIN, f"{entry.entry_id}:system:master")
+                master_device = registry.async_get_device_by_identifier(
+                    master_identifier, entry.entry_id,
+                )
+                if master_device is None:
+                    master_device = registry.async_get_or_create(
+                        config_entry_id=entry.entry_id,
+                        identifiers={master_identifier},
+                        name="Roth Master",
+                    )
+                additions.extend(_new_system_sensors(
+                    coordinator, system_added, master_device_id=master_device.id,
+                ))
         if additions:
             # Reservations are already in model.pending before Core's synchronous
             # callback schedules its asynchronous add task. Its None return is not
@@ -141,7 +178,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     process_evidence()
 
 
-def _new_system_sensors(coordinator, added: set[tuple[str, int | None]]):
+def _new_system_sensors(coordinator, added: set[tuple[str, int | None]], *,
+                        master_device_id: str | None = None):
     """Keep Master first in the product projection, then confirmed physical slots."""
     if ("master", None) not in added:
         added.add(("master", None))
@@ -161,13 +199,13 @@ def _new_system_sensors(coordinator, added: set[tuple[str, int | None]]):
 
         def comparison(slot=slot):
             row = next(row for row in coordinator.system_overview.master_view().extensions if row.slot == slot)
-            if row.rf_percent is None and row.configured_mode is None and row.actual_direction is None:
+            if row.rf_percent is None or row.configured_mode is None or row.actual_direction is None:
                 return None
             rf = "unknown" if row.rf_percent is None else f"{row.rf_percent}%"
             return (f"RF {rf} | Configured {row.configured_mode or 'unknown'}"
                     f" | Actual {row.actual_direction or 'unknown'}")
 
-        yield RothSystemSensor(coordinator, "master", f"extension_{slot}", f"Extension {slot} comparison", comparison)
+        yield RothSystemSensor(coordinator, "master", f"extension_{slot}", f"Extension {slot}", comparison)
         module = f"8ch:{slot}"
         for field, name, unit in (("rf_percent", "Signal strength", "%"),
                                   ("configured_mode", "Configured mode", None),
@@ -176,7 +214,10 @@ def _new_system_sensors(coordinator, added: set[tuple[str, int | None]]):
                 view = page()
                 return view.pump if field == "pump" else getattr(view.comparison, field)
 
-            yield RothSystemSensor(coordinator, module, field, name, value, unit)
+            yield RothSystemSensor(
+                coordinator, module, field, name, value, unit,
+                master_device_id=master_device_id,
+            )
 
 
 class RothSystemSensor(SensorEntity):
@@ -186,7 +227,7 @@ class RothSystemSensor(SensorEntity):
     _attr_should_poll = False
 
     def __init__(self, coordinator, module: str, field: str, name: str, value, unit: str | None = None,
-                 *, attributes=None):
+                 *, attributes=None, master_device_id: str | None = None):
         super().__init__()
         self._coordinator, self._value = coordinator, value
         self._attributes = attributes
@@ -197,15 +238,18 @@ class RothSystemSensor(SensorEntity):
         else:
             slot = module[4:]
             device_key = f"{coordinator.config_entry_id}:system:8ch:{slot}"
-            device_name = f"Roth 8-channel extension {slot}"
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device_key)}, name=device_name)
+            device_name = f"Roth Extension {slot}"
+        device_info = {"identifiers": {(DOMAIN, device_key)}, "name": device_name}
+        if module != "master" and master_device_id is not None:
+            device_info["via_device_id"] = master_device_id
+        self._attr_device_info = DeviceInfo(**device_info)
         self._attr_unique_id = f"{device_key}:{field}"
         self._attr_name = name
         self._attr_native_unit_of_measurement = unit
 
     @property
     def available(self) -> bool:
-        return self._coordinator._is_active()
+        return self._coordinator._is_active() and self._value() is not None
 
     @property
     def native_value(self) -> str | int | None:
@@ -217,14 +261,168 @@ class RothSystemSensor(SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if self.available:
+        if self._coordinator._is_active():
             self._unsubscribe = self._coordinator.async_add_listener(self.async_write_ha_state)
 
     def async_write_ha_state(self) -> None:
-        if self.available:
+        if self._coordinator._is_active():
             super().async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+        await super().async_will_remove_from_hass()
+
+
+class RothZoneDemandSensor(SensorEntity):
+    """Read-only projection of an already-polled shared demand word."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = False
+
+    def __init__(self, coordinator, zone: str, generation: str):
+        super().__init__()
+        self._coordinator = coordinator
+        self._zone = zone.upper()
+        self._generation = generation
+        self._unsubscribe = None
+        self._attr_unique_id = f"site_{zone.lower()}_zone_heat_demand"
+        self._attr_suggested_object_id = f"roth_{self._attr_unique_id}"
+        self._attr_name = f"Roth {zone} Heat demand"
+        self._attr_device_info = zone_device_info(coordinator.config_entry_id, zone.upper())
+
+    def _is_current(self) -> bool:
+        return (self._generation == self._coordinator.generation
+                and _is_active_entry_generation(self.hass, self._coordinator.config_entry_id, self._coordinator)
+                and self._zone in self._coordinator.room_zones
+                and self._zone not in self._coordinator.excluded_rooms
+                and self._coordinator.room_present(self._zone))
+
+    @property
+    def native_value(self):
+        value = self._coordinator.room_heat_demand(self._zone) if self._is_current() else None
+        return None if value is None else ("active" if value else "inactive")
+
+    @property
+    def available(self):
+        return self.native_value is not None
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        if self._is_current():
+            self._unsubscribe = self._coordinator.async_add_room_projection_listener(self.async_write_ha_state)
+
+    def async_write_ha_state(self):
+        if self._is_current():
+            super().async_write_ha_state()
+
+    async def async_will_remove_from_hass(self):
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+        await super().async_will_remove_from_hass()
+
+
+class RothRoomDiagnosticSensor(SensorEntity):
+    """Room RF/battery projection; absent positive wire binding stays unavailable."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = False
+    _attr_native_unit_of_measurement = "%"
+
+    def __init__(self, coordinator, zone: str, metric: str, generation: str):
+        super().__init__()
+        if metric not in ("rf_signal", "battery"):
+            raise ValueError("Unsupported room diagnostic metric")
+        self._coordinator = coordinator
+        self._zone = zone.upper()
+        self._metric = metric
+        self._generation = generation
+        self._unsubscribe = None
+        self._attr_unique_id = f"site_{zone.lower()}_{metric}"
+        self._attr_suggested_object_id = f"roth_{self._attr_unique_id}"
+        self._attr_name = f"Roth {zone} { 'RF signal' if metric == 'rf_signal' else 'Battery' }"
+        self._attr_device_info = zone_device_info(coordinator.config_entry_id, zone.upper())
+
+    def _is_current(self) -> bool:
+        return (self._generation == self._coordinator.generation
+                and _is_active_entry_generation(self.hass, self._coordinator.config_entry_id, self._coordinator)
+                and self._zone in self._coordinator.room_zones
+                and self._zone not in self._coordinator.excluded_rooms
+                and self._coordinator.room_present(self._zone))
+
+    @property
+    def native_value(self):
+        if not self._is_current():
+            return None
+        kind = (MeasurementKind.ROOM_RF_SIGNAL if self._metric == "rf_signal"
+                else MeasurementKind.ROOM_BATTERY)
+        return self._coordinator.room_diagnostic_percent(self._zone, kind)
+
+    @property
+    def available(self):
+        return self.native_value is not None
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        if self._is_current():
+            self._unsubscribe = self._coordinator.async_add_listener(self.async_write_ha_state)
+
+    def async_write_ha_state(self):
+        if self._is_current():
+            super().async_write_ha_state()
+
+    async def async_will_remove_from_hass(self):
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+        await super().async_will_remove_from_hass()
+
+
+class RothWindowSensor(SensorEntity):
+    """Read-only controller-reported window state on the existing zone Device."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = False
+
+    def __init__(self, coordinator, zone: str, generation: str):
+        super().__init__()
+        self._coordinator = coordinator
+        self._zone = zone.upper()
+        self._generation = generation
+        self._unsubscribe = None
+        self._attr_unique_id = f"site_{zone.lower()}_window_state"
+        self._attr_suggested_object_id = f"roth_{self._attr_unique_id}"
+        self._attr_name = f"Roth {zone} Window state"
+        self._attr_device_info = zone_device_info(coordinator.config_entry_id, zone.upper())
+
+    def _is_current(self) -> bool:
+        return (self._generation == self._coordinator.generation
+                and _is_active_entry_generation(self.hass, self._coordinator.config_entry_id, self._coordinator)
+                and self._zone in self._coordinator.room_zones
+                and self._zone not in self._coordinator.excluded_rooms
+                and self._zone in (self._coordinator._read_plan.window or {})
+                and self._coordinator.room_present(self._zone))
+
+    @property
+    def native_value(self):
+        return self._coordinator.room_window_state(self._zone) if self._is_current() else None
+
+    @property
+    def available(self):
+        return self.native_value is not None
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        if self._is_current():
+            self._unsubscribe = self._coordinator.async_add_room_projection_listener(self.async_write_ha_state)
+
+    def async_write_ha_state(self):
+        if self._is_current():
+            super().async_write_ha_state()
+
+    async def async_will_remove_from_hass(self):
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
@@ -250,7 +448,8 @@ class RothTemperatureSensor(SensorEntity):
         self._attr_unique_id = identity
         self._attr_suggested_object_id = "roth_" + identity
         self.entity_description = SensorEntityDescription(key=kind, name=display_name(language, zone, kind))
-        if kind in (MeasurementKind.ROOM_MEASURED.value, MeasurementKind.FLOOR_MEASURED.value):
+        if kind in (MeasurementKind.ROOM_MEASURED.value, MeasurementKind.FLOOR_MEASURED.value,
+                    MeasurementKind.ROOM_TARGET.value):
             self._attr_device_info = zone_device_info(coordinator.config_entry_id, zone.upper())
 
     def _is_current(self) -> bool:

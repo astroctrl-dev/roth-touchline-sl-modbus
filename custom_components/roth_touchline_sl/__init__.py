@@ -29,7 +29,7 @@ async def async_setup_entry(hass, entry):
     from .local_inputs import local_read_map_is_absent, parse_read_map, read_local_snapshot
     from .persistence import InclusionPersistence
     from .read_plan import compile_read_plan, resolve_applicable_read_profile
-    from .zone_selection import parse_room_selection, saved_primary_selection
+    from .zone_selection import migrate_legacy_selections, saved_thermostat_selection
 
     if entry.data.get(CONF_SOURCE_PROFILE) != OWNER_RTU_PROFILE:
         return False
@@ -37,15 +37,16 @@ async def async_setup_entry(hass, entry):
         read_connection = ReadConnection.from_data(entry.data)
     except ValueError:
         return False
-    settings = {**entry.data, **entry.options}
     try:
-        primary = parse_room_selection(saved_primary_selection(entry.data, entry.options))
-        extra = parse_room_selection(settings.get(CONF_ROOM_ZONE_RANGE, ""))
+        # Resolve data/options legacy fields once using the same precedence as
+        # the options form. Empty extra ranges are not blank unified selections.
+        effective_selection = migrate_legacy_selections(entry.data, entry.options)
+        thermostat_zones = saved_thermostat_selection(entry.data, entry.options)
     except (TypeError, ValueError):
         return False
-    if not primary.zones and not extra.zones:
+    room_zones = effective_selection.zones
+    if not room_zones:
         return False
-    room_zones = tuple(dict.fromkeys((*primary.zones, *extra.zones)))
     persistence_map = hass.data.setdefault(DOMAIN, {}).setdefault("_inclusion_persistence", {})
     persistence = persistence_map.get(entry.entry_id)
     if persistence is None:
@@ -77,13 +78,18 @@ async def async_setup_entry(hass, entry):
         except (ValueError, RecursionError):
             _LOGGER.warning("Roth local read map is invalid; polling Master telemetry only")
     applicable_profile = None
+    extension_probe_allowed = False
     epoch = entry.data.get(ROUTE_EPOCH)
-    if (snapshot is None and valid_route_epoch(epoch) and entry.data.get(CONF_CONFIRMED_BMS_EPOCH) == epoch
-            and await hass.async_add_executor_job(local_read_map_is_absent, Path(path).parent, entry.entry_id)):
+    map_absent = (snapshot is None and await hass.async_add_executor_job(
+        local_read_map_is_absent, Path(path).parent, entry.entry_id))
+    if (map_absent and valid_route_epoch(epoch)
+            and entry.data.get(CONF_CONFIRMED_BMS_EPOCH) == epoch):
         applicable_profile = resolve_applicable_read_profile(entry.entry_id, read_connection)
+        extension_probe_allowed = True
     read_plan = compile_read_plan(entry.entry_id, read_connection, local_map,
                                   selected_rooms=room_zones, excluded=document.excluded,
-                                  applicable_profile=applicable_profile, thermostat_zones=primary.zones)
+                                  applicable_profile=applicable_profile, thermostat_zones=thermostat_zones,
+                                  extension_probe_allowed=extension_probe_allowed)
     grant_snapshot = await hass.async_add_executor_job(
         partial(read_local_snapshot, Path(path).parent, entry.entry_id, grant=True))
     authority = None

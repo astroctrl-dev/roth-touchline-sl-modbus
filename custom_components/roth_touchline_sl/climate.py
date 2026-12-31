@@ -141,7 +141,7 @@ class RothRoomClimate(ClimateEntity):
     @property
     def hvac_action(self) -> HVACAction | None:
         """Show reported heat demand, not configured mode or actuator position."""
-        demand = self._coordinator.room_heat_demand(self._zone)
+        demand = self._coordinator.room_climate_heat_demand(self._zone)
         if demand is None:
             return None
         return HVACAction.HEATING if demand else HVACAction.IDLE

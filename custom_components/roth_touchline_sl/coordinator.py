@@ -21,11 +21,11 @@ from .model import Reading
 from .naming import stable_sensor_id
 from .network_settings import ROUTE_EPOCH, ReadConnection, valid_route_epoch
 from .owner_rtu import RoomSetpoint, RoomTargetBinding, async_read_mapped, async_write_room_target
-from .poll_schedule import Poll, PollSchedule, compile_polls
+from .poll_schedule import Poll, PollSchedule, compile_polls, extension_poll_is_eligible
 from .read_plan import ReadPlan, compile_read_plan
 from .room_profile import room_profile_offset
 from .rtu_controls import ZoneRegisters, control_resolver_for_entry
-from .system_overview import SystemOverview
+from .system_overview import SystemOverview, SystemSampleExpiry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,6 +36,16 @@ class DemandReport:
     rooms: frozenset[str]
     floors: frozenset[str]
     expires: float
+
+
+@dataclass(frozen=True, slots=True)
+class RoomDiagnosticSample:
+    percent: int
+    expires: float
+
+
+ROOM_DIAGNOSTIC_MAX_AGE = 600.0
+ROOM_DIAGNOSTIC_KINDS = frozenset({MeasurementKind.ROOM_RF_SIGNAL, MeasurementKind.ROOM_BATTERY})
 
 
 class RothCoordinator(DataUpdateCoordinator):
@@ -57,8 +67,12 @@ class RothCoordinator(DataUpdateCoordinator):
         for zone, (word, _) in self._read_plan.demand.items():
             self._demand_zones.setdefault(word, []).append(zone)
         demand_slots = {zones[0] for zones in self._demand_zones.values()}
-        keys = tuple((zone, kind) for zone, kind in self._read_plan.offsets
-                     if kind is not demand or zone in demand_slots)
+        self._window_zones: dict[int, list[str]] = {}
+        for zone, (word, _) in (self._read_plan.window or {}).items():
+            self._window_zones.setdefault(word, []).append(zone)
+        keys = tuple(key for key in self._read_plan.legacy_sweep_keys
+                     if not key[0].startswith("8ch:")
+                     and (key[1] is not demand or key[0] in demand_slots))
         self.target_zones = frozenset(zone for zone in self.room_zones - self.excluded_rooms
                                       if self.read_offset(zone, target) is not None
                                       or persistence.model.has_owner_proof("site_" + stable_sensor_id(zone, target.value)))
@@ -66,8 +80,12 @@ class RothCoordinator(DataUpdateCoordinator):
         self._room_humidity = {}
         self._demand_reports: dict[int, DemandReport] = {}
         self._demand_timers: dict[int, asyncio.TimerHandle] = {}
+        self._window_reports: dict[int, tuple[int, frozenset[str]]] = {}
+        self._room_diagnostic_samples: dict[tuple[str, MeasurementKind], RoomDiagnosticSample] = {}
+        self._system_expiry_timer = SystemSampleExpiry()
         self.system_overview = SystemOverview(self._read_plan.extensions,
-                                              confirmed=persistence.confirmed_8ch, master_cache=persistence.master_cache)
+                                              confirmed=persistence.confirmed_8ch, master_cache=persistence.master_cache,
+                                              on_expire=self._system_samples_expired)
         self._floor_details = {zone: FloorDetails() for zone in self.room_zones
                                if self.read_offset(zone, floor) is not None}
         # Keep the old freshness ceilings independent of the new cadence.
@@ -332,6 +350,67 @@ class RothCoordinator(DataUpdateCoordinator):
             return None
         return self._heat_demand(zone)
 
+    def room_climate_heat_demand(self, zone: str) -> bool | None:
+        """Keep the legacy climate action projection limited to explicit local maps."""
+        key = (zone.upper(), MeasurementKind.ZONE_HEAT_DEMAND)
+        if self._read_plan.local_zone_offset(key) is None:
+            return None
+        return self.room_heat_demand(zone)
+
+    def room_window_state(self, zone: str) -> str | None:
+        """Return only the latest successful controller-reported selected-zone bit."""
+        zone = zone.upper()
+        binding = (self._read_plan.window or {}).get(zone)
+        if (not self._is_active() or binding is None or zone not in self.room_zones
+                or zone in self.excluded_rooms or not self.room_present(zone)):
+            return None
+        word, bit = binding
+        report = self._window_reports.get(word)
+        if report is None or zone not in report[1]:
+            return None
+        return "open" if report[0] & (1 << bit) else "closed"
+
+    def _eligible_window_zones(self, word: int) -> tuple[str, ...]:
+        return tuple(zone for zone in self._window_zones[word] if self.room_present(zone))
+
+    def _room_diagnostic_poll_eligible(self, zone: str, kind: MeasurementKind) -> bool:
+        if (kind not in ROOM_DIAGNOSTIC_KINDS or zone not in self.room_zones
+                or zone in self.excluded_rooms or self.read_offset(zone, kind) is None
+                or not self.room_present(zone)):
+            return False
+        room = self.model.inventory.get("site_" + stable_sensor_id(zone, MeasurementKind.ROOM_MEASURED.value))
+        return room is None or room.raw_value is None or room.raw_value <= 3000
+
+    def _observe_room_diagnostic(self, zone: str, kind: MeasurementKind, reading: Reading) -> None:
+        key = (zone, kind)
+        raw = reading.value
+        if (reading.quality is Quality.VALID and type(raw) is int and not isinstance(raw, bool)
+                and 0 <= raw <= 100):
+            self._room_diagnostic_samples[key] = RoomDiagnosticSample(raw, monotonic() + ROOM_DIAGNOSTIC_MAX_AGE)
+        else:
+            self._room_diagnostic_samples.pop(key, None)
+        self._schedule_system_expiry()
+
+    def room_diagnostic_percent(self, zone: str, kind: MeasurementKind) -> int | None:
+        zone = zone.upper()
+        if (not self._is_active() or not self._room_diagnostic_poll_eligible(zone, kind)):
+            return None
+        room = self.model.inventory.get("site_" + stable_sensor_id(zone, MeasurementKind.ROOM_MEASURED.value))
+        if room is not None and type(room.raw_value) is int and room.raw_value > 3000:
+            return None
+        sample = self._room_diagnostic_samples.get((zone, kind))
+        if sample is None or monotonic() >= sample.expires:
+            return None
+        return sample.percent
+
+    def _expire_room_diagnostics(self) -> bool:
+        now = monotonic()
+        expired = [key for key, sample in self._room_diagnostic_samples.items()
+                   if now >= sample.expires]
+        for key in expired:
+            self._room_diagnostic_samples.pop(key, None)
+        return bool(expired)
+
     def _clear_demand_word(self, word: int) -> None:
         self._demand_reports.pop(word, None)
         timer = self._demand_timers.pop(word, None)
@@ -377,6 +456,7 @@ class RothCoordinator(DataUpdateCoordinator):
 
     async def async_drain(self) -> None:
         """Called after authority revocation; no new sends or mirror requests."""
+        self._system_expiry_timer.close()
         if self._poll_task is not None:
             self._poll_task.cancel()
             await asyncio.gather(self._poll_task, return_exceptions=True)
@@ -386,6 +466,8 @@ class RothCoordinator(DataUpdateCoordinator):
         self._room_humidity.clear()
         for word in tuple(self._demand_reports):
             self._clear_demand_word(word)
+        self._room_diagnostic_samples.clear()
+        self._window_reports.clear()
         self.system_overview.clear_current()
         self._floor_details.clear()
         await self.discovery.async_close()
@@ -408,11 +490,16 @@ class RothCoordinator(DataUpdateCoordinator):
         if kind is MeasurementKind.ZONE_HEAT_DEMAND:
             word, _ = self._read_plan.demand[zone]
             return bool(self._eligible_demand_zones(word))
+        if kind is MeasurementKind.WINDOW_STATE:
+            word, _ = self._read_plan.window[zone]
+            return bool(self._eligible_window_zones(word))
+        if kind in ROOM_DIAGNOSTIC_KINDS:
+            return self._room_diagnostic_poll_eligible(zone, kind)
         if kind in FLOOR_DETAIL_KINDS:
             return self._floor_admitted(zone)
         if zone.startswith("8ch:"):
-            slot = int(zone[4:])
-            return kind == self._read_plan.extensions[slot].rf or slot in self.system_overview.confirmed_slots
+            return extension_poll_is_eligible(poll, self._read_plan.extensions,
+                                              self.system_overview.fresh_slots)
         return zone == "master" or kind is MeasurementKind.ROOM_MEASURED or self.room_present(zone)
 
     def _poll_recurs(self, poll: Poll) -> bool:
@@ -439,6 +526,9 @@ class RothCoordinator(DataUpdateCoordinator):
             if kind is MeasurementKind.ZONE_HEAT_DEMAND:
                 word, _ = self._read_plan.demand[zone]
                 return await self._async_read_demand(word, self._eligible_demand_zones(word))
+            if kind is MeasurementKind.WINDOW_STATE:
+                word, _ = self._read_plan.window[zone]
+                return await self._async_read_window(word, self._eligible_window_zones(word))
             readings = {}
             for key in poll.keys:
                 if not self._read_route_is_current():
@@ -481,11 +571,56 @@ class RothCoordinator(DataUpdateCoordinator):
                 if self._floor_admitted(zone):
                     self._floor_details[zone].observe(kind, reading)
                 continue
+            if kind in ROOM_DIAGNOSTIC_KINDS:
+                self._observe_room_diagnostic(zone, kind, reading)
+                continue
             self._queue_measurement(zone, kind, reading)
         return readings
 
+    async def _async_read_window(self, word: int, zones: tuple[str, ...]):
+        key = (zones[0], MeasurementKind.WINDOW_STATE)
+        readings = await async_read_mapped((key,), self._transport_lock, self._read_route_is_current,
+                                           connection=self._read_connection, read_plan=self._read_plan)
+        self._window_reports.pop(word, None)
+        if not self._read_route_is_current():
+            return {}
+        reading = readings.get(key)
+        raw = valid_uint16(reading) if reading is not None else None
+        if raw is not None:
+            eligible = frozenset(zones) & frozenset(self._eligible_window_zones(word))
+            if eligible:
+                self._window_reports[word] = (raw, eligible)
+        return readings
+
+    def _system_samples_expired(self, _slots) -> None:
+        if self._is_active():
+            self.async_update_listeners()
+
+    def _schedule_system_expiry(self) -> None:
+        deadlines = [deadline for deadline in (
+            self.system_overview.freshness_deadline(),
+            min((sample.expires for sample in self._room_diagnostic_samples.values()), default=None),
+        ) if deadline is not None]
+        if deadlines and self._is_active():
+            self._system_expiry_timer.schedule(
+                asyncio.get_running_loop(), min(deadlines) - monotonic(), self._expire_system_samples,
+            )
+        else:
+            self._system_expiry_timer.cancel_pending()
+
+    def _expire_system_samples(self) -> None:
+        if not self._is_active():
+            return
+        self.system_overview.expire()
+        diagnostics_expired = self._expire_room_diagnostics()
+        self._schedule_system_expiry()
+        if diagnostics_expired:
+            self.async_update_listeners()
+
     def _observe_system_word(self, offset: int, reading: Reading) -> None:
-        if self.system_overview.observe(offset, reading):
+        updated = self.system_overview.observe(offset, reading)
+        self._schedule_system_expiry()
+        if updated:
             self.persistence.master_cache = self.system_overview.master.snapshot()
             self.persistence.schedule_save_if_changed()
 

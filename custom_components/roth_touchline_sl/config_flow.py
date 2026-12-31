@@ -14,19 +14,22 @@ from .const import (CONF_ALLOW_FLOOR_CHANGES, CONF_CONFIRMED_BMS_EPOCH, CONF_CON
 from .floor_change import floor_changes_allowed
 from .network_settings import DEFAULT_READ_UNIT, ROUTE_EPOCH, ReadConnection, route_updates
 from .owner_rtu import async_validate_read_connection
-from .zone_selection import parse_room_selection, saved_primary_selection
+from .zone_selection import (ROOM_ZONE_THERMOSTAT_SELECTION, migrate_legacy_selections,
+                             parse_room_selection, saved_thermostat_selection)
 
 
 def _selection(user_input, *, previous_floors=()):
     try:
         primary = parse_room_selection(user_input.get(CONF_ZONES, ""))
-        extra = parse_room_selection(user_input.get(CONF_ROOM_ZONE_RANGE, ""))
+        legacy_text = user_input.get(CONF_ROOM_ZONE_RANGE, "")
+        legacy = parse_room_selection(legacy_text) if legacy_text else None
     except ValueError as err:
         raise vol.Invalid(str(err)) from err
-    if not primary.zones and not extra.zones:
-        raise vol.Invalid("invalid_zones")
-    return {CONF_ZONES: list(primary.singles), CONF_ROOM_ZONE_SELECTION: primary.text,
-            CONF_ROOM_ZONE_RANGE: extra.text, CONF_FLOOR_ZONES: list(previous_floors),
+    zones = tuple(dict.fromkeys((*primary.zones, *(legacy.zones if legacy else ()))))
+    merged = parse_room_selection(", ".join(zones))
+    return {CONF_ROOM_ZONE_SELECTION: merged.text,
+            ROOM_ZONE_THERMOSTAT_SELECTION: primary.text,
+            CONF_FLOOR_ZONES: list(previous_floors),
             CONF_NAME_LANGUAGE: user_input.get(CONF_NAME_LANGUAGE, DEFAULT_NAME_LANGUAGE)}
 
 
@@ -50,7 +53,6 @@ def _schema(*, setup, zones, room_range, language, allow_floor_changes=False, ne
     if setup:
         fields.update(_confirmation_field(network or {}))
     fields[vol.Optional(CONF_ZONES, default=zones)] = str
-    fields[vol.Optional(CONF_ROOM_ZONE_RANGE, default=room_range)] = str
     fields[vol.Required(CONF_NAME_LANGUAGE, default=language)] = selector.SelectSelector(
         selector.SelectSelectorConfig(options=[DEFAULT_NAME_LANGUAGE, *SUPPORTED_NAME_LANGUAGES],
                                       mode=selector.SelectSelectorMode.DROPDOWN,
@@ -124,21 +126,33 @@ class RothConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors = {}
             current = {**self.config_entry.data, **self.config_entry.options}
             try:
-                zones = saved_primary_selection(self.config_entry.data, self.config_entry.options)
+                zones = migrate_legacy_selections(
+                    self.config_entry.data, self.config_entry.options).text
             except ValueError as err:
                 zones = ""
                 if user_input is None:
                     errors["base"] = str(err)
             values = {
                 CONF_ZONES: zones,
-                CONF_ROOM_ZONE_RANGE: current.get(CONF_ROOM_ZONE_RANGE, ""),
+                CONF_ROOM_ZONE_RANGE: "",
                 CONF_NAME_LANGUAGE: current.get(CONF_NAME_LANGUAGE, DEFAULT_NAME_LANGUAGE),
                 CONF_ALLOW_FLOOR_CHANGES: floor_changes_allowed(self.config_entry),
             }
             if user_input is not None:
                 values.update(user_input)
                 try:
-                    settings = _selection(values, previous_floors=current.get(CONF_FLOOR_ZONES) or ())
+                    zone_settings = _selection(values, previous_floors=current.get(CONF_FLOOR_ZONES) or ())
+                    if parse_room_selection(values.get(CONF_ZONES, "")).text == zones:
+                        preserved = saved_thermostat_selection(
+                            self.config_entry.data, self.config_entry.options)
+                        zone_settings[ROOM_ZONE_THERMOSTAT_SELECTION] = (
+                            parse_room_selection(", ".join(preserved)).text if preserved else "")
+                    data = {**self.config_entry.data, **zone_settings}
+                    settings = {**self.config_entry.options, **zone_settings}
+                    for retired_key in (CONF_ZONES, CONF_ROOM_ZONE_RANGE):
+                        data.pop(retired_key, None)
+                        settings.pop(retired_key, None)
+                    self.hass.config_entries.async_update_entry(self.config_entry, data=data)
                     settings[CONF_ALLOW_FLOOR_CHANGES] = values[CONF_ALLOW_FLOOR_CHANGES] is True
                     return self.async_create_entry(title="", data=settings)
                 except vol.Invalid as err:
